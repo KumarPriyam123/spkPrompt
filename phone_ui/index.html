@@ -666,6 +666,10 @@ main {
   color: var(--text-2); min-width: 3.5ch; text-align: right;
 }
 
+.rc-more { display: flex; flex-direction: column; gap: 10px; }
+.rc-more[hidden] { display: none; }
+.rc-row-actions .rc-btn.rc-icon-btn { flex: 0 0 44px; padding: 0; font-size: 16px; }
+#rc-more-btn.on { background: var(--primary-btn); color: #fff; }
 .rc-header {
   display: flex; align-items: center; justify-content: space-between;
   padding-bottom: 8px; margin-bottom: 2px;
@@ -682,7 +686,7 @@ main {
 }
 
 /* when remote bar is visible, give main bottom padding so content isn't hidden */
-body:has(.remote-bar.visible) main { padding-bottom: 140px; }
+body:has(.remote-bar.visible) main { padding-bottom: calc(var(--rc-h, 140px) + 16px); }
 
 /* ── RESPONSIVE ──────────────────────────────────────────────────────────────── */
 @media (max-width: 640px) {
@@ -745,6 +749,152 @@ body:has(.remote-bar.visible) main { padding-bottom: 140px; }
   animation: pulse-border 1s infinite alternate;
   color: var(--gold);
 }
+
+/* ── RECORD SYSTEM AUDIO ─────────────────────────────────────────────────── */
+.rc-rec-btn {
+  width: 100%;
+  gap: 8px;
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  color: var(--red);
+  font-weight: 600;
+  transition: all .2s ease;
+  white-space: nowrap;
+}
+.rc-rec-btn.is-busy {
+  background: color-mix(in srgb, var(--gold) 20%, transparent);
+  border-color: var(--gold);
+  color: var(--gold);
+  animation: pulse-border 1.2s infinite alternate;
+}
+.rc-rec-btn.is-recording {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+.rc-rec-btn.is-recording .rc-btn-icon { animation: rec-blink 1.1s steps(2, start) infinite; }
+@keyframes rec-blink { to { visibility: hidden; } }
+.rec-transcript {
+  width: 100%; max-height: 55vh; overflow: auto;
+  padding: 14px; border-radius: var(--r-sm); border: 1px solid var(--outline);
+  background: var(--surface-2); color: var(--text-1);
+  font-family: var(--sans); font-size: 14px; line-height: 1.6;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  user-select: text; -webkit-user-select: text;
+}
+/* ── AI ANSWERS ───────────────────────────────────────────────────────────── */
+.rc-ai {
+  border: 1px solid color-mix(in srgb, var(--gold) 35%, var(--outline));
+  border-radius: var(--r-md); padding: 8px 10px;
+  background: color-mix(in srgb, var(--gold) 6%, transparent);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.rc-ai-head { display: flex; align-items: center; gap: 10px; }
+.ai-head-text { flex: 1; min-width: 0; cursor: pointer; }
+.ai-title { font-family: var(--label); font-size: 13px; font-weight: 700; color: var(--gold); }
+.ai-model { font-weight: 500; color: var(--text-3); font-size: 11px; margin-left: 4px; }
+.ai-status { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-status.err { color: var(--red); }
+.ai-status.live { color: var(--green); }
+.ai-mini { min-height: 36px; padding: 6px 10px; font-size: 12px; }
+.ai-chev { min-width: 36px; }
+.ai-switch {
+  width: 50px; height: 28px; border-radius: 14px; flex-shrink: 0;
+  background: var(--surface-4); position: relative; transition: background .2s;
+}
+.ai-switch .ai-knob {
+  position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%;
+  background: var(--text-2); transition: left .2s, background .2s;
+}
+.ai-switch.on { background: var(--gold); }
+.ai-switch.on .ai-knob { left: 25px; background: #fff; }
+.ai-switch.pending { animation: pulse-border .8s infinite alternate; }
+.ai-switch.offline { opacity: .45; }
+.ai-card { display: flex; flex-direction: column; gap: 8px; }
+.ai-card.hidden { display: none; }
+.ai-body { display: flex; gap: 8px; align-items: stretch; }
+.ai-body .ai-scroll { flex: 1; min-width: 0; }
+.ai-rail {
+  flex: 0 0 26px; position: relative; border-radius: 13px; cursor: grab;
+  background: var(--surface-2); border: 1px solid var(--outline);
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.ai-rail[hidden] { display: none; }
+.ai-rail.dragging { cursor: grabbing; border-color: var(--gold); }
+.ai-rail-thumb {
+  position: absolute; left: 2px; right: 2px; min-height: 22px; border-radius: 11px;
+  background: color-mix(in srgb, var(--gold) 55%, transparent); border: 1.5px solid var(--gold);
+}
+.ai-rail:not(.dragging) .ai-rail-thumb { transition: top .2s ease, height .2s ease; }
+.ai-scroll {
+  max-height: 32vh; overflow-y: auto; padding: 10px 12px;
+  border-radius: var(--r-sm); background: var(--surface-2); border: 1px solid var(--outline);
+  user-select: text; -webkit-user-select: text;
+}
+.ai-q { font-family: var(--serif); font-style: italic; font-size: 13px; color: var(--text-2); margin-bottom: 6px; }
+.ai-q:empty, .ai-heard:empty { display: none; }
+.ai-a { font-size: 15px; line-height: 1.55; color: var(--text-1); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-a b { color: var(--gold); }
+.ai-a:empty::before { content: attr(data-hint); color: var(--text-3); font-size: 13px; font-style: italic; }
+.ai-heard { margin-top: 8px; font-size: 12px; font-style: italic; color: var(--primary); }
+.ai-actions { display: flex; gap: 6px; }
+.ai-mode { display: flex; align-items: center; gap: 10px; }
+.ai-a-wrap { position: relative; }
+.ai-lap {
+  position: absolute; left: -6px; right: -6px; pointer-events: none;
+  border: 1.5px solid var(--gold); border-radius: 6px;
+  background: color-mix(in srgb, var(--gold) 9%, transparent);
+  transition: top .2s ease, height .2s ease;
+}
+.ai-lap span {
+  position: absolute; right: 4px; top: -9px; font-size: 9px; font-family: var(--label);
+  font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+  background: var(--gold); color: #111; padding: 1px 5px; border-radius: 4px;
+}
+.ai-lap-row { display: flex; align-items: center; gap: 6px; }
+.ai-lap-row[hidden], .ai-lap[hidden] { display: none; }
+.ai-lap-lbl { flex: 1; font-size: 12px; color: var(--gold); }
+.ai-a.tappable { cursor: pointer; }
+.ai-mode.hidden { display: none; }
+.ai-switch-sm { width: 40px; height: 22px; }
+.ai-switch-sm .ai-knob { width: 16px; height: 16px; }
+.ai-switch-sm.on .ai-knob { left: 21px; }
+.ai-mode-lbl { font-size: 12px; color: var(--text-2); white-space: nowrap; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+.ai-gap { flex: 1; min-width: 60px; }
+.ai-gap:disabled { opacity: .35; }
+.ai-gap-val { min-width: 34px; text-align: right; }
+.ai-actions .rc-btn.ai-primary { background: var(--gold); color: #111; }
+.ai-actions .rc-btn { flex: 1 1 0; min-width: 0; min-height: 38px; padding: 6px 4px; font-size: 12px; white-space: nowrap; }
+.ai-actions .rc-btn.ai-ic { flex: 0 0 44px; }
+.ai-actions .rc-btn.ai-ic.on { background: var(--gold); color: #111; }
+.ai-edit {
+  width: 100%; min-height: 120px; resize: none; padding: 0; border: none; outline: none;
+  background: transparent; color: var(--text-1);
+  font-family: var(--sans); font-size: 15px; line-height: 1.55;
+}
+.ai-edit[hidden] { display: none; }
+.ai-scroll.editing { border-color: var(--gold); }
+.ai-edited { font-style: normal; font-size: 11px; color: var(--gold); margin-left: 6px; }
+.ai-ctx-help { font-size: 12px; color: var(--text-2); line-height: 1.5; }
+.ai-ctx-text {
+  width: 100%; min-height: 40vh; resize: vertical; padding: 12px;
+  border-radius: var(--r-sm); border: 1px solid var(--outline);
+  background: var(--surface-2); color: var(--text-1);
+  font-family: var(--sans); font-size: 14px; line-height: 1.5;
+}
+.ai-ctx-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-3); }
+.ai-ctx-meta .ok { color: var(--green); }
+.ai-ctx-meta .warn { color: var(--gold); }
+.rc-row-actions .rc-btn { flex: 1 1 0; min-width: 0; }
+.rc-row-actions .rc-btn-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 640px) {
+  .rc-row-actions .rc-btn-hint { display: none; }
+  .rc-row-actions .rc-btn { gap: 6px; padding-left: 8px; padding-right: 8px; }
+}
+/* Toasts used to sit on the Control Panel's bottom row and swallow taps meant
+   for Screenshot / Record. While the panel is open, show them under the header. */
+body:has(.remote-bar.visible) .toast-box { bottom: auto; top: calc(var(--header-h) + 12px); }
+.toast-box .toast-msg { pointer-events: none; }
 
 .modal-overlay {
   position: fixed; inset: 0; z-index: 1000;
@@ -819,7 +969,90 @@ body:has(.remote-bar.visible) main { padding-bottom: 140px; }
 .toast-msg.error { background: #321616; color: #fca5a5; border: 1px solid #6b2121; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes toast-out { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(-12px); } }
-  </style>
+
+/* Screen sharing */
+#share-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(760px, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  border: 1px solid var(--outline);
+  border-radius: 16px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  box-shadow: 0 22px 70px #0007;
+}
+#share-dialog::backdrop { background: #080a136e; }
+.share-header, .share-preview-area, .share-footer { padding: 14px 18px; }
+.share-header { border-bottom: 1px solid var(--outline); }
+.share-header h2 { font-size: 1.1rem; }
+.share-preview-area { display: grid; gap: 12px; }
+.share-source, .share-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.share-source { justify-content: space-between; }
+.share-footer {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid var(--outline);
+  background: var(--surface-1);
+}
+.share-help, #share-status { color: var(--text-1); font-size: .875rem; line-height: 1.45; }
+#share-stage {
+  position: relative;
+  overflow: hidden;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  background: #08090c;
+}
+#share-preview {
+  display: block;
+  max-width: 100%;
+  max-height: min(52dvh, 450px);
+  cursor: crosshair;
+  touch-action: none;
+}
+/* What the presenter sees: everything outside the box is dimmed. */
+#share-box { position: absolute; border: 2px solid #ffe367; box-shadow: 0 0 0 100vmax #0009; pointer-events: none; }
+#share-box[data-label]:not([data-label=""])::after {
+  content: attr(data-label);
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding: 1px 6px;
+  background: #ffe367;
+  color: #111;
+  font-size: .72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.share-btn {
+  min-height: 40px;
+  padding: 8px 13px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--surface-3);
+  color: var(--text-1);
+  font-size: .875rem;
+  font-weight: 600;
+}
+.share-btn:hover:not(:disabled) { background: var(--surface-4); }
+.share-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.share-btn.primary { background: var(--primary-btn); color: #fff; }
+.share-btn.primary:hover:not(:disabled) { background: var(--primary-btn-h); }
+.share-btn:disabled { opacity: .6; cursor: default; }
+#share-launch[data-live="true"] { border-color: var(--primary); color: var(--primary); }
+#share-monitor { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+@media (max-width: 480px) {
+  .share-header, .share-preview-area, .share-footer { padding: 12px; }
+  #share-preview { max-height: 42dvh; }
+}
+
+</style>
 </head>
 <body>
 
@@ -966,13 +1199,8 @@ body:has(.remote-bar.visible) main { padding-bottom: 140px; }
 
 <!-- ══ REMOTE CONTROL BAR ═══════════════════════════════════════════════════ -->
 <div class="remote-bar" id="remote-bar">
-  <div class="rc-header">
-    <div class="rc-header-left">
-      <div class="rc-icon">🎛</div>
-      <span class="rc-title">Control Panel</span>
-    </div>
-    <button class="help-btn" id="rc-help-btn" title="What is this?">?</button>
-  </div>
+  <!-- slide / scroll / opacity controls: folded away by default (⋯ button) -->
+  <div class="rc-more" id="rc-more" hidden>
   <div class="rc-row">
     <button class="rc-btn rc-nav" onclick="sendCmd({cmd:'navigate',delta:-1})">◀ Prev</button>
     <button class="rc-btn rc-nav primary" onclick="sendCmd({cmd:'navigate',delta:1})">Next ▶</button>
@@ -999,12 +1227,113 @@ body:has(.remote-bar.visible) main { padding-bottom: 140px; }
       <span class="rc-slider-val" id="rc-opacity-val">93%</span>
     </div>
   </div>
-  <div class="rc-row">
+  </div>
+  <div class="rc-ai" id="rc-ai">
+    <div class="rc-ai-head">
+      <button class="ai-switch" id="ai-switch" role="switch" aria-checked="false"
+              onclick="aiToggle()" title="AI answers on the laptop on/off"><span class="ai-knob"></span></button>
+      <div class="ai-head-text" onclick="aiToggleCard()">
+        <div class="ai-title">✦ AI answers <span class="ai-model" id="ai-model"></span></div>
+        <div class="ai-status" id="ai-status">Connect to see the overlay</div>
+      </div>
+      <button class="rc-btn ai-mini" id="ai-ctx-btn" onclick="aiOpenContext()" title="Meeting context for the AI">📝 Context</button>
+      <button class="rc-btn ai-mini ai-chev" id="ai-chev" onclick="aiToggleCard()" title="Show / hide the answer">▾</button>
+    </div>
+    <div class="ai-mode" id="ai-mode">
+      <button class="ai-switch ai-switch-sm" id="ai-auto" role="switch" aria-checked="false"
+              onclick="aiSetAuto()" title="Answer by itself after the client pauses"><span class="ai-knob"></span></button>
+      <span class="ai-mode-lbl" id="ai-mode-lbl">Manual: tap Answer now</span>
+      <input type="range" class="rc-slider ai-gap" id="ai-gap" min="1" max="8" step="0.5" value="4"
+             oninput="aiGapInput(this)" onchange="aiGapCommit(this)" />
+      <span class="rc-slider-val ai-gap-val" id="ai-gap-val">4s</span>
+    </div>
+    <div class="ai-card hidden" id="ai-card">
+      <div class="ai-body">
+      <div class="ai-scroll" id="ai-scroll">
+        <div class="ai-q" id="ai-q"></div>
+        <div class="ai-a-wrap" id="ai-a-wrap">
+          <div class="ai-a" id="ai-a"></div>
+          <div class="ai-lap" id="ai-lap" hidden><span>on laptop</span></div>
+        </div>
+        <textarea class="ai-edit" id="ai-edit" hidden spellcheck="true"
+                  placeholder="Edit the answer: the laptop updates as you type"></textarea>
+        <div class="ai-heard" id="ai-heard"></div>
+      </div>
+        <div class="ai-rail" id="ai-rail" hidden title="Drag: what the laptop shows">
+          <div class="ai-rail-thumb" id="ai-rail-thumb"></div>
+        </div>
+      </div>
+      <div class="ai-lap-row" id="ai-lap-row" hidden>
+        <span class="ai-lap-lbl" id="ai-lap-lbl">🖥 Laptop shows the top</span>
+        <button class="rc-btn ai-mini" onclick="aiLapScroll(-1)" title="Scroll the laptop's answer up">▲</button>
+        <button class="rc-btn ai-mini" onclick="aiLapScroll(1)" title="Scroll the laptop's answer down">▼</button>
+      </div>
+      <div class="ai-actions">
+        <button class="rc-btn" id="ai-now-btn" onclick="aiAnswerNow()" title="Answer what the client said (or re-answer the last question)">↻ Answer now</button>
+        <button class="rc-btn" onclick="aiAsk()" title="Type a question for the AI">⌨ Ask</button>
+        <button class="rc-btn" onclick="aiNewChat()" title="Forget earlier questions">New chat</button>
+        <button class="rc-btn ai-ic" id="ai-edit-btn" onclick="aiEditToggle()" title="Edit the answer shown on the laptop">✎</button>
+        <button class="rc-btn ai-ic" onclick="aiCopy()" title="Copy the answer">📋</button>
+      </div>
+    </div>
+  </div>
+  <div class="rc-row rc-row-actions">
+    <button class="rc-btn" id="share-launch" onclick="openScreenShare()">Share my screen</button>
     <button class="rc-btn rc-screenshot-btn" id="rc-screenshot-btn" onclick="triggerScreenshot()" title="Take Screenshot of presenter screen (Ctrl+Shift+Q)">
       <span class="rc-btn-icon">📸</span>
-      <span class="rc-btn-text" id="rc-shot-text">Take Screenshot</span>
+      <span class="rc-btn-text" id="rc-shot-text">Screenshot</span>
       <span class="rc-btn-hint">Ctrl+Shift+Q</span>
     </button>
+    <button class="rc-btn rc-rec-btn" id="rc-rec-btn" onclick="toggleRecording()" title="Record what the laptop is playing; Stop copies the transcript to this device">
+      <span class="rc-btn-icon" id="rc-rec-icon">🎙</span>
+      <span class="rc-btn-text" id="rc-rec-text">Record</span>
+    </button>
+    <button class="rc-btn rc-icon-btn" id="rc-more-btn" onclick="rcToggleMore()" title="Slides, scroll, font size, opacity">⋯</button>
+    <button class="rc-btn rc-icon-btn" id="rc-help-btn" title="What is this?">?</button>
+  </div>
+</div>
+
+<!-- ══ AI MEETING CONTEXT MODAL ════════════════════════════════════════════ -->
+<div class="modal-overlay" id="ai-ctx-modal" onclick="if(event.target===this)aiCloseContext()">
+  <div class="modal-card" style="max-width:640px">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <span class="modal-icon">📝</span>
+        <span class="modal-title">Meeting context for the AI</span>
+      </div>
+      <button class="modal-close-btn" onclick="aiCloseContext()">✕</button>
+    </div>
+    <div class="modal-body" style="align-items:stretch">
+      <div class="ai-ctx-help">Who the client is, the role or deal, what you want to stress, facts about you, numbers to quote. The AI also reads your current notes, so no need to repeat them.</div>
+      <textarea id="ai-ctx-text" class="ai-ctx-text" spellcheck="true"
+                placeholder="e.g. Interview for SDE-AI intern at Acme (fintech). Interviewer: Priya, eng manager.&#10;Stress: RAG + evals, shipped JobMatch to real users.&#10;Notice period: available from Jan 2027. Expected stipend: …"></textarea>
+      <div class="ai-ctx-meta"><span id="ai-ctx-count">0 chars</span><span id="ai-ctx-sync"></span></div>
+    </div>
+    <div class="modal-footer">
+      <button class="modal-btn secondary" onclick="aiClearContext()">Clear</button>
+      <button class="modal-btn primary" id="ai-ctx-send" onclick="aiSendContext()">Send to laptop</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══ TRANSCRIPT MODAL (shown only when the automatic copy is blocked) ════ -->
+<div class="modal-overlay" id="rec-modal" onclick="if(event.target===this)closeRecModal()">
+  <div class="modal-card" style="max-width:640px">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <span class="modal-icon">🎙</span>
+        <span class="modal-title">Transcript</span>
+      </div>
+      <button class="modal-close-btn" onclick="closeRecModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="rec-transcript" id="rec-transcript-text"></div>
+      <div class="modal-status-badge" id="rec-modal-badge"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="modal-btn secondary" onclick="closeRecModal()">Close</button>
+      <button class="modal-btn primary" id="rec-copy-btn" onclick="copyTranscriptAgain()">📋 Copy to Clipboard</button>
+    </div>
   </div>
 </div>
 
@@ -1037,6 +1366,7 @@ body:has(.remote-bar.visible) main { padding-bottom: 140px; }
 <script>
 // ── STATE ─────────────────────────────────────────────────────────────────────
 let slides = [""], currentSlide = 0, mode = "firebase";
+let connectedFirebaseUrl = "";
 let ws = null, debounceTimer = null, typingTimer = null;
 let topCollapsed = false;
 let fbPollTimer = null, lastRemoteText = null;   // two-way sync: pick up overlay edits
@@ -1394,6 +1724,10 @@ applyTheme();
 
 // ── MODE ──────────────────────────────────────────────────────────────────────
 function setMode(m) {
+  if (mode !== m) {
+    window.closeScreenShare?.();
+    connectedFirebaseUrl = "";
+  }
   mode = m;
   document.getElementById("tab-cloud").classList.toggle("active", m==="firebase");
   document.getElementById("tab-local").classList.toggle("active", m==="local");
@@ -1644,10 +1978,13 @@ async function fbConnect(){
     if(typeof val==="string"&&val){ lastRemoteText=val; loadContent(val); }
     setStatus("connected");
     setBtnState(btn,"connected");
+    if (connectedFirebaseUrl !== url) window.closeScreenShare?.();
+    connectedFirebaseUrl = url;
     localStorage.setItem("overlay-fb-url",url);
     startFbPoll();
     startPresence();
     showRemoteBar();
+    sendCmd({cmd:"ai_hello"});
     setTimeout(collapseTop, 900);
   } catch { setStatus("error","FAILED"); setBtnState(btn,"failed"); }
 }
@@ -1675,11 +2012,13 @@ function startFbPoll(){
     });
   }
   fbPollTimer=setInterval(fbPoll, fbStream ? 5000 : 800);
+  aiStartStream(url);
 }
 function stopFbPoll(){
   clearInterval(fbPollTimer); fbPollTimer=null;
   clearTimeout(fbPendingTimer); fbPendingTimer=null;
   if(fbStream){ fbStream.close(); fbStream=null; }
+  aiStopStream();
 }
 function applyRemote(val){
   // ignore our own writes (incl. late echoes of older ones) and no-op refreshes
@@ -1734,7 +2073,7 @@ function connectWS(){
   setStatus("","CONNECTING…"); setBtnState(btn,"connecting");
   try{
     ws=new WebSocket(`ws://${addr}`);
-    ws.onopen   =()=>{ setStatus("connected"); setBtnState(btn,"connected"); showRemoteBar(); setTimeout(collapseTop,900); };
+    ws.onopen   =()=>{ setStatus("connected"); setBtnState(btn,"connected"); showRemoteBar(); setTimeout(collapseTop,900); sendCmd({cmd:"ai_hello"}); };
     ws.onclose  =()=>{ setStatus("","DISCONNECTED"); setBtnState(btn,"idle"); ws=null; hideRemoteBar(); };
     ws.onerror  =()=>{ setStatus("error","FAILED"); setBtnState(btn,"failed"); };
     ws.onmessage=ev=>{
@@ -1742,6 +2081,14 @@ function connectWS(){
         const d = JSON.parse(ev.data);
         if (d && d.type === "screenshot") {
           onScreenshotReceived(d);
+          return;
+        }
+        if (d && (d.type === "rec_status" || d.type === "transcript")) {
+          recInbox(d.type, d);
+          return;
+        }
+        if (d && d.type === "ai_state") {
+          aiApply(d);
           return;
         }
       } catch {}
@@ -1796,6 +2143,10 @@ const POPOVER_CONTENT = {
       <li><span class="chip">A− A+</span> Adjust font size on the overlay</li>
       <li><span class="chip gold">OPACITY</span> Control overlay transparency</li>
       <li><span class="chip" style="background:var(--primary);color:#000">📸 SNAP</span> Capture presenter screen (Ctrl+Shift+Q) &amp; copy to clipboard</li>
+      <li><span class="chip" style="background:var(--red);color:#fff">🎙 REC</span> Record what the laptop is playing; Stop copies the transcript to this device's clipboard</li>
+      <li><span class="chip gold">✎ EDIT</span> Change the answer shown on the laptop as you type; the next answer replaces it</li>
+      <li><span class="chip gold">🖥 BOX</span> The gold box on the AI answer = what the laptop overlay shows right now. Drag the gold bar on the right (or tap the rail, or ▲ ▼) to move the overlay. Scroll the answer itself freely: it does not move the laptop</li>
+      <li><span class="chip gold">✦ AI</span> Switch on: the laptop listens to the client. <b>Manual</b> (default): it answers only when you tap Answer now. <b>Auto</b>: it answers once the client pauses for the slider's seconds. The answer shows at the top of your notes (and here). 📝 Context = what the AI should know before the meeting. The API key is set on the laptop (⚙ → AI ANSWERS)</li>
     </ul>
     <div class="pop-note">Commands are sent over the active connection (Firebase or Local). The overlay must be connected for controls to work.</div>`
 };
@@ -1922,6 +2273,14 @@ function onOpacitySlider(el) {
   opacityDebounce = setTimeout(() => sendCmd({cmd:"opacity", value: v}), 60);
 }
 
+function rcToggleMore(force) {
+  const more = document.getElementById("rc-more");
+  const open = typeof force === "boolean" ? force : more.hidden;
+  more.hidden = !open;
+  document.getElementById("rc-more-btn").classList.toggle("on", open);
+  try { localStorage.setItem("overlay-rc-more", open ? "open" : "closed"); } catch (e) {}
+}
+try { if (localStorage.getItem("overlay-rc-more") === "open") rcToggleMore(true); } catch (e) {}
 function showRemoteBar() { remoteBar.classList.add("visible"); }
 function hideRemoteBar() { remoteBar.classList.remove("visible"); }
 
@@ -1961,11 +2320,11 @@ function updateScreenshotBtnState(state) {
     if (rcBtn) rcBtn.classList.remove("is-snapping");
     if (hdrBtn) hdrBtn.classList.remove("is-snapping");
     if (txt) txt.textContent = "Copied to Clipboard! ✓";
-    setTimeout(() => { if (txt && !isSnapping) txt.textContent = "Take Screenshot"; }, 2500);
+    setTimeout(() => { if (txt && !isSnapping) txt.textContent = "Screenshot"; }, 2500);
   } else {
     if (rcBtn) rcBtn.classList.remove("is-snapping");
     if (hdrBtn) hdrBtn.classList.remove("is-snapping");
-    if (txt) txt.textContent = "Take Screenshot";
+    if (txt) txt.textContent = "Screenshot";
   }
 }
 
@@ -2138,6 +2497,621 @@ function downloadScreenshot() {
   showToast("⬇ Screenshot downloaded", "info");
 }
 
+// ── RECORD SYSTEM AUDIO → TRANSCRIPT → CLIPBOARD ──────────────────────────────
+// Record: the overlay captures what the laptop is PLAYING (not its mic) and
+// transcribes it on the laptop. Stop: the transcript comes back here and is
+// copied to THIS device's clipboard.
+const REC_KEY = "overlay-rec";
+const REC_MAX_AGE = 3 * 60 * 60 * 1000;       // the overlay stops by itself after 3 h
+let recState = "idle";                        // idle | starting | recording | finishing
+let recReqId = null, recStartedAt = 0, recTick = null;
+let recStopFailures = 0, lastTranscript = "";
+const recWaiters = {};                        // node -> pending waiter (see recAwait)
+
+function recConnected() {
+  return mode === "local" ? !!ws && ws.readyState === WebSocket.OPEN : !!getDbUrl();
+}
+function recInbox(node, payload) {            // local-WS messages land here
+  const w = recWaiters[node];
+  if (w) w.offer(payload);
+}
+
+// Wait for the overlay's answer on `node` ("rec_status" | "transcript") that
+// carries our req_id. Answers left over from earlier recordings are ignored.
+function recAwait(node, reqId, timeoutMs, onInterim) {
+  return new Promise((resolve, reject) => {
+    let deadline = Date.now() + timeoutMs, timer = null, settled = false;
+    const finish = (fn, v) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      if (recWaiters[node] === waiter) delete recWaiters[node];
+      fn(v);
+    };
+    const waiter = {
+      offer(p) {
+        if (!p || p.req_id !== reqId) return;
+        if (node === "rec_status" && p.state === "downloading") {
+          deadline = Date.now() + 120000;     // first-run model download: keep waiting
+          if (onInterim) onInterim(p);
+          return;
+        }
+        finish(resolve, p);
+      },
+      cancel() { finish(reject, new Error("CANCELLED")); }
+    };
+    if (recWaiters[node]) recWaiters[node].cancel();
+    recWaiters[node] = waiter;
+    const dbUrl = getDbUrl();
+    async function tick() {
+      if (settled) return;
+      if (Date.now() > deadline) { finish(reject, new Error("TIMEOUT")); return; }
+      if (mode === "firebase" && dbUrl) {
+        try {
+          // Poll the tiny req_id first; fetch the body only once it is ours.
+          const idRes = await fetch(`${dbUrl}/overlay/${node}/req_id.json`, {cache: "no-store"});
+          if (idRes.ok && (await idRes.json()) === reqId) {
+            const res = await fetch(`${dbUrl}/overlay/${node}.json`, {cache: "no-store"});
+            if (res.ok) waiter.offer(await res.json());
+          }
+        } catch (e) { /* offline blip: keep polling until the deadline */ }
+      }
+      if (!settled) timer = setTimeout(tick, 300);
+    }
+    tick();
+  });
+}
+
+function recFmt(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const p = n => String(n).padStart(2, "0");
+  return (s >= 3600 ? Math.floor(s / 3600) + ":" : "") + p(Math.floor(s / 60) % 60) + ":" + p(s % 60);
+}
+function setRecLabel(text) {
+  const el = document.getElementById("rc-rec-text");
+  if (el) el.textContent = text;
+}
+function setRecState(state) {
+  recState = state;
+  const btn = document.getElementById("rc-rec-btn");
+  const icon = document.getElementById("rc-rec-icon");
+  if (btn) {
+    btn.classList.toggle("is-recording", state === "recording");
+    btn.classList.toggle("is-busy", state === "starting" || state === "finishing");
+  }
+  clearInterval(recTick); recTick = null;
+  if (icon) icon.textContent = state === "recording" ? "⏹" : "🎙";
+  if (state === "idle")           setRecLabel("Record");
+  else if (state === "starting")  setRecLabel("Starting…");
+  else if (state === "finishing") setRecLabel("Getting text…");
+  else {
+    const paint = () => setRecLabel(recFmt(Date.now() - recStartedAt) + " · Stop & Copy");
+    paint(); recTick = setInterval(paint, 1000);
+  }
+}
+function recReset() {
+  recReqId = null; recStartedAt = 0; recStopFailures = 0;
+  try { localStorage.removeItem(REC_KEY); } catch (e) {}
+  setRecState("idle");
+}
+
+function toggleRecording() {
+  if (recState === "idle")      return startRecording();
+  if (recState === "recording") return stopRecording();
+  if (recState === "starting")  return cancelRecording();
+  // finishing: the transcript is on its way; ignore extra taps
+}
+
+async function startRecording() {
+  if (!recConnected()) {
+    showToast(mode === "local" ? "⚠️ Connect to Local Bridge first" : "⚠️ Connect to Firebase first", "warn");
+    return;
+  }
+  const reqId = "rec_" + Date.now() + "_" + Math.random().toString(36).substring(2, 6);
+  recReqId = reqId;
+  setRecState("starting");
+  sendCmd({ cmd: "rec_start", req_id: reqId });
+  let st;
+  try {
+    st = await recAwait("rec_status", reqId, 12000,
+                        p => setRecLabel("Speech model " + (p.detail || 0) + "%"));
+  } catch (e) {
+    if (recReqId !== reqId) return;           // cancelled by the user
+    // Never leave the laptop recording with nothing here to stop it.
+    sendCmd({ cmd: "rec_stop", req_id: reqId });
+    recReset();
+    showToast("❌ Overlay didn't answer. Is the updated SpeakerNotes running?", "error");
+    return;
+  }
+  if (recReqId !== reqId) return;
+  if (st.state !== "recording") {
+    recReset();
+    showToast("❌ " + (st.detail || "Recording could not start"), "error");
+    return;
+  }
+  recStartedAt = Date.now();
+  try { localStorage.setItem(REC_KEY, JSON.stringify({ reqId, startedAt: recStartedAt })); } catch (e) {}
+  setRecState("recording");
+  showToast("🎙 Recording laptop audio. Tap again to stop & copy", "info");
+}
+
+function cancelRecording() {
+  const reqId = recReqId;
+  if (recWaiters.rec_status) recWaiters.rec_status.cancel();
+  recReset();
+  if (reqId) sendCmd({ cmd: "rec_stop", req_id: reqId });
+  showToast("Recording cancelled", "info");
+}
+
+// Runs inside the Stop tap. Browsers only allow clipboard writes that start
+// during a tap, but the transcript arrives a moment later, so the clipboard is
+// handed a promise for the text right now and fills in when it resolves.
+async function stopRecording() {
+  const reqId = recReqId;
+  setRecState("finishing");
+  sendCmd({ cmd: "rec_stop", req_id: reqId });
+
+  const textP = recAwait("transcript", reqId, 15000).then(p => {
+    if (p.error) throw new Error(p.error);
+    if (!p.text || !p.text.trim()) throw new Error("EMPTY");
+    return p.text;
+  });
+
+  let clipP = null;
+  if (navigator.clipboard && typeof navigator.clipboard.write === "function" &&
+      typeof ClipboardItem !== "undefined") {
+    const blobP = textP.then(t => new Blob([t], { type: "text/plain" }));
+    blobP.catch(() => {});
+    try {
+      clipP = navigator.clipboard.write([new ClipboardItem({ "text/plain": blobP })]);
+      clipP.catch(() => {});
+    } catch (e) { clipP = null; }             // browser wants a ready Blob: fall back below
+  }
+
+  let text;
+  try {
+    text = await textP;
+  } catch (e) {
+    if (recReqId !== reqId) return;
+    if (e.message === "TIMEOUT" && ++recStopFailures < 2) {
+      // The laptop keeps the transcript, so a second Stop can still fetch it.
+      setRecState("recording");
+      showToast("⚠️ No answer from the overlay. Tap Stop again to retry", "warn");
+      return;
+    }
+    const msg = e.message === "TIMEOUT" ? "❌ Overlay unreachable. Recording could not be fetched"
+              : e.message === "EMPTY"   ? "🔇 Nothing was heard. Was audio playing on the laptop?"
+              : "❌ " + e.message;
+    recReset();
+    showToast(msg, e.message === "EMPTY" ? "warn" : "error");
+    return;
+  }
+
+  lastTranscript = text;
+  recReset();
+  if (mode === "firebase" && getDbUrl()) {     // don't leave the transcript in the database
+    fetch(`${getDbUrl()}/overlay/transcript.json`, { method: "DELETE" }).catch(() => {});
+  }
+
+  let copied = false;
+  if (clipP) { try { await clipP; copied = true; } catch (e) {} }
+  if (!copied) copied = await copyTextToClipboard(text);
+  const words = text.trim().split(/\s+/).length;
+  if (copied) {
+    showToast(`📋 Transcript copied (${words} words). Paste anywhere`, "success");
+  } else {
+    showTranscriptModal(text, false);         // one more tap on Copy always works
+    showToast("🎙 Transcript ready. Tap Copy", "info");
+  }
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
+  }
+  try {                                        // http:// pages have no Clipboard API
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return !!ok;
+  } catch (e) { return false; }
+}
+
+function showTranscriptModal(text, copied) {
+  const modal = document.getElementById("rec-modal");
+  const body = document.getElementById("rec-transcript-text");
+  const badge = document.getElementById("rec-modal-badge");
+  if (!modal || !body) return;
+  body.textContent = text;
+  if (badge) {
+    badge.textContent = copied ? "✓ Copied to clipboard" : "⚠️ Tap Copy to put it on the clipboard";
+    badge.style.color = copied ? "var(--green)" : "var(--gold)";
+  }
+  modal.classList.add("open");
+}
+function closeRecModal() {
+  const modal = document.getElementById("rec-modal");
+  if (modal) modal.classList.remove("open");
+}
+async function copyTranscriptAgain() {
+  if (!lastTranscript) return;
+  const btn = document.getElementById("rec-copy-btn");
+  const ok = await copyTextToClipboard(lastTranscript);
+  if (btn) btn.textContent = ok ? "Copied! ✓" : "Select the text and copy it";
+  if (ok) {
+    showTranscriptModal(lastTranscript, true);
+    showToast("📋 Transcript copied!", "success");
+  }
+  setTimeout(() => { if (btn) btn.textContent = "📋 Copy to Clipboard"; }, 2000);
+}
+
+// A phone browser may reload this page while the laptop is still recording
+// (tab discarded in the background). Pick the recording back up.
+(function restoreRecording() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(REC_KEY) || "null");
+    if (saved && saved.reqId && Date.now() - saved.startedAt < REC_MAX_AGE) {
+      recReqId = saved.reqId; recStartedAt = saved.startedAt;
+      setRecState("recording");
+    } else if (saved) {
+      localStorage.removeItem(REC_KEY);
+    }
+  } catch (e) {}
+})();
+
+// ── AI ANSWERS (switch, live answer, meeting context) ─────────────────────────
+// The laptop does the work: it listens to the client (system audio), calls
+// Gemini / Groq / NVIDIA with the key saved on the laptop, and shows the answer at the
+// top of the notes card. This panel turns it on/off, mirrors the answer, and
+// sends the pre-meeting context. State arrives on overlay/ai_state (Firebase)
+// or as {type:"ai_state"} messages (Local WS); the overlay re-sends it every
+// 15 s, so silence for 40 s means the overlay is closed.
+const AI_CTX_KEY = "overlay-ai-context";
+const AI_CARD_KEY = "overlay-ai-card";
+let aiState = null, aiSeenAt = 0, aiStream = null, aiStreamEvents = 0;
+let aiPending = null, aiPendingTimer = null;
+
+function aiHash(str) {                       // FNV-1a 32 (matches ai_config.context_hash)
+  let h = 0x811c9dc5;
+  for (const b of new TextEncoder().encode(str || "")) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, "0");
+}
+function aiOnline() { return !!aiState && Date.now() - aiSeenAt < 40000; }
+function aiEsc(s) { return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+function aiFormat(text) {                    // "- " bullets + **bold**, everything escaped
+  return aiEsc(text).split("\n").map(l => l.replace(/^\s*[-*•]\s+/, "•  "))
+    .join("\n").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/\*\*/g, "");
+}
+
+function aiStartStream(url) {
+  aiStopStream();
+  if (!window.EventSource || !url) return;
+  aiStreamEvents = 0;
+  aiStream = new EventSource(`${url}/overlay/ai_state.json`);
+  aiStream.addEventListener("put", e => {
+    try {
+      const m = JSON.parse(e.data);
+      if (m.path !== "/" || !m.data) return;
+      // The first event replays whatever is stored; only trust it as "online"
+      // if it was written recently (an overlay that crashed leaves it behind).
+      const first = aiStreamEvents++ === 0;
+      if (first && Math.abs(Date.now() / 1000 - (m.data.ts || 0)) > 90) { aiState = m.data; aiRender(); return; }
+      aiApply(m.data);
+    } catch (err) {}
+  });
+}
+function aiStopStream() { if (aiStream) { aiStream.close(); aiStream = null; } }
+
+function aiApply(st) {
+  if (!st || typeof st !== "object") return;
+  aiState = st; aiSeenAt = Date.now();
+  if (aiPending !== null && st.on === aiPending) { aiPending = null; clearTimeout(aiPendingTimer); }
+  aiRender();
+}
+
+function aiStatusText(st) {
+  if (!recConnected()) return ["Connect to see the overlay", ""];
+  if (!st || !aiOnline()) return ["Overlay offline: open SpeakerNotes on the laptop", "err"];
+  if (aiPending !== null) return [aiPending ? "Turning on…" : "Turning off…", ""];
+  const noKey = st.has_key ? "" : " · no API key on the laptop (⚙ → AI ANSWERS)";
+  if (!st.on) return ["Off: tap the switch to answer the client" + noKey, st.has_key ? "" : "err"];
+  if (st.error) return ["⚠ " + st.error, "err"];
+  const map = {
+    loading: "Loading speech model…",
+    downloading: `Downloading speech model ${st.detail || 0}%`,
+    listening: st.speaking ? "Client speaking…"
+      : (st.heard && !st.auto) ? `${st.heard.split(/\s+/).length} words heard · tap Answer now`
+      : "Listening to the client" + (st.note ? ` · ${/reply/.test(st.note) ? st.note : "answered in " + st.note}` : ""),
+    thinking: "Thinking…",
+    answering: "Answering…",
+  };
+  return [(map[st.state] || st.state) + noKey, st.state === "listening" || st.state === "answering" ? "live" : ""];
+}
+
+function aiRender() {
+  const st = aiState, online = aiOnline();
+  const sw = document.getElementById("ai-switch");
+  const shownOn = aiPending !== null ? aiPending : !!(st && st.on && online);
+  sw.classList.toggle("on", shownOn);
+  sw.classList.toggle("pending", aiPending !== null);
+  sw.classList.toggle("offline", !online);
+  sw.setAttribute("aria-checked", shownOn ? "true" : "false");
+  const [txt, cls] = aiStatusText(st);
+  const stEl = document.getElementById("ai-status");
+  stEl.textContent = txt; stEl.className = "ai-status " + cls;
+  document.getElementById("ai-model").textContent =
+    st && st.provider ? `${({groq: "Groq", nvidia: "NVIDIA", gemini: "Gemini"})[st.provider] || st.provider} · ${(st.model || "").replace(/^nvidia\//, "")}` : "";
+  const on = !!(st && st.on && online);
+  const qEl = document.getElementById("ai-q");
+  qEl.textContent = on && st.question ? `“${st.question}”` : "";
+  if (on && st.edited) qEl.insertAdjacentHTML("beforeend", '<span class="ai-edited">✎ edited</span>');
+  aiEditCheck(st, on);
+  const a = document.getElementById("ai-a");
+  a.innerHTML = on && st.answer ? aiFormat(st.answer) : "";
+  a.dataset.hint = on ? "The answer appears here when the client finishes speaking." : "AI is off.";
+  document.getElementById("ai-heard").textContent = on && st.heard ? "▶ " + st.heard : "";
+  aiRenderMode(st, online);
+  aiRenderLap(on && st.answer ? st.view : null);
+  const card = document.getElementById("ai-card");
+  const want = localStorage.getItem(AI_CARD_KEY) !== "closed";
+  card.classList.toggle("hidden", !(on && want));
+  document.getElementById("ai-chev").textContent = on && want ? "▾" : "▸";
+  aiRenderCtxSync();
+}
+setInterval(() => { if (aiState) aiRender(); }, 5000);   // flips to "offline" on its own
+
+function aiToggle() {
+  if (!recConnected()) { showToast("Connect to the overlay first", "warn"); return; }
+  if (!aiOnline()) { showToast("Overlay is offline. Open SpeakerNotes on the laptop", "warn"); sendCmd({cmd: "ai_hello"}); return; }
+  const want = !(aiState && aiState.on);
+  aiPending = want;
+  sendCmd({cmd: "ai_toggle", on: want});
+  if (want) localStorage.setItem(AI_CARD_KEY, "open");
+  clearTimeout(aiPendingTimer);
+  aiPendingTimer = setTimeout(() => {
+    if (aiPending !== null) { aiPending = null; aiRender(); showToast("The overlay did not respond", "error"); }
+  }, 6000);
+  aiRender();
+}
+function aiToggleCard() {
+  const open = localStorage.getItem(AI_CARD_KEY) !== "closed";
+  localStorage.setItem(AI_CARD_KEY, open ? "closed" : "open");
+  aiRender();
+}
+function aiRequireOn() {
+  if (aiState && aiState.on && aiOnline()) return true;
+  showToast("Turn AI answers on first", "warn");
+  return false;
+}
+// Which part of the answer the laptop overlay shows (st.view = [top, bottom]
+// fractions). The gold box marks it in the text; the rail on the right is the
+// whole answer, its gold thumb is the laptop's window: drag it (or tap the
+// rail, or ▲ ▼) to move the overlay. Scrolling the phone's own text is free:
+// the phone only follows the laptop while you drag, or when the laptop's view
+// moved by itself and you have not touched the answer for a few seconds.
+let aiLapLocal = null, aiLapLocalUntil = 0, aiLapDragging = false;
+let aiLapShown = null, aiUserScrollAt = 0, aiProgScrollUntil = 0;
+const aiScrollEl = document.getElementById("ai-scroll");
+["touchstart", "wheel", "pointerdown", "scroll"].forEach(ev =>
+  aiScrollEl.addEventListener(ev, () => {
+    if (!aiLapDragging && (ev !== "scroll" || Date.now() > aiProgScrollUntil)) aiUserScrollAt = Date.now();
+  }, {passive: true}));
+
+function aiRenderLap(view) {
+  const box = document.getElementById("ai-lap"), row = document.getElementById("ai-lap-row");
+  const rail = document.getElementById("ai-rail"), thumb = document.getElementById("ai-rail-thumb");
+  if ((aiLapDragging || Date.now() < aiLapLocalUntil) && aiLapLocal && view) view = aiLapLocal;
+  const partial = Array.isArray(view) && view.length === 2 && (view[1] - view[0]) < 0.985;
+  box.hidden = row.hidden = rail.hidden = !partial;
+  if (!partial) { aiLapShown = null; return; }
+  const [top, bot] = view;
+  box.style.top = `calc(${(top * 100).toFixed(2)}% - 4px)`;
+  box.style.height = `calc(${((bot - top) * 100).toFixed(2)}% + 8px)`;
+  thumb.style.top = `${(top * 100).toFixed(2)}%`;
+  thumb.style.height = `${((bot - top) * 100).toFixed(2)}%`;
+  document.getElementById("ai-lap-lbl").textContent =
+    top < 0.01 ? `🖥 Laptop shows the top ${Math.round(bot * 100)}%`
+    : bot > 0.99 ? `🖥 Laptop shows the end`
+    : `🖥 Laptop shows ${Math.round(top * 100)}–${Math.round(bot * 100)}%`;
+  const moved = !aiLapShown || Math.abs(aiLapShown[0] - top) > 0.005;
+  aiLapShown = [top, bot];
+  if (moved && (aiLapDragging || Date.now() - aiUserScrollAt > 5000)) aiLapFollow(top, bot);
+}
+function aiLapFollow(top, bot) {           // bring the box into the phone's view
+  const ans = document.getElementById("ai-a"), sc = aiScrollEl, h = ans.offsetHeight;
+  const bTop = ans.offsetTop + top * h, bBot = ans.offsetTop + bot * h;
+  if (bTop < sc.scrollTop || bBot > sc.scrollTop + sc.clientHeight) {
+    aiProgScrollUntil = Date.now() + 900;  // our own scroll is not "the user scrolled"
+    sc.scrollTo({top: Math.max(0, bTop - 24), behavior: aiLapDragging ? "auto" : "smooth"});
+  }
+}
+let aiLapSendT = 0, aiLapSendTimer = null;
+function aiLapSendTo(top) {                // throttled while dragging, last value always sent
+  const send = () => { aiLapSendT = Date.now(); sendCmd({cmd: "ai_scroll", to: top}); };
+  clearTimeout(aiLapSendTimer);
+  const wait = 120 - (Date.now() - aiLapSendT);
+  if (wait <= 0) send(); else aiLapSendTimer = setTimeout(send, wait);
+}
+function aiLapView() { return (aiState && Array.isArray(aiState.view)) ? aiState.view : [0, 1]; }
+function aiLapSet(top) {
+  const [t0, b0] = aiLapView(), span = b0 - t0;
+  top = Math.max(0, Math.min(1 - span, top));
+  aiLapLocal = [top, top + span]; aiLapLocalUntil = Date.now() + 1500;
+  aiRenderLap(aiLapLocal);
+  aiLapSendTo(top);
+}
+function aiLapScroll(dir) {
+  if (!aiRequireOn()) return;
+  const [top, bot] = aiLapLocal && Date.now() < aiLapLocalUntil ? aiLapLocal : aiLapView();
+  aiUserScrollAt = 0;                      // buttons: let the phone follow the box
+  aiLapSet(top + dir * (bot - top) * 0.85);
+}
+(function railDrag() {
+  const rail = document.getElementById("ai-rail");
+  let grab = 0;                             // where on the thumb it was grabbed (fraction)
+  const frac = e => { const r = rail.getBoundingClientRect(); return (e.clientY - r.top) / r.height; };
+  rail.addEventListener("pointerdown", e => {
+    if (!aiRequireOn()) return;
+    e.preventDefault();
+    const [top, bot] = aiLapView(), f = frac(e);
+    grab = (f >= top && f <= bot) ? f - top : (bot - top) / 2;   // tap outside: centre there
+    aiLapDragging = true; rail.classList.add("dragging");
+    rail.setPointerCapture(e.pointerId);
+    aiLapSet(f - grab);
+  });
+  rail.addEventListener("pointermove", e => { if (aiLapDragging) aiLapSet(frac(e) - grab); });
+  const end = () => {
+    if (!aiLapDragging) return;
+    aiLapDragging = false; rail.classList.remove("dragging");
+    aiLapLocalUntil = Date.now() + 1500;   // hold the local value until the laptop confirms
+  };
+  rail.addEventListener("pointerup", end);
+  rail.addEventListener("pointercancel", end);
+})();
+
+// Answer mode: manual (only "Answer now") or auto after the client pauses N s.
+let aiModeLocalUntil = 0;              // keep the user's own slider value while it syncs
+function aiRenderMode(st, online) {
+  const row = document.getElementById("ai-mode");
+  row.classList.toggle("hidden", !(st && online));
+  if (!st || !online) return;
+  const sw = document.getElementById("ai-auto"), gap = document.getElementById("ai-gap");
+  if (Date.now() > aiModeLocalUntil) {
+    sw.classList.toggle("on", !!st.auto);
+    sw.setAttribute("aria-checked", st.auto ? "true" : "false");
+    if (typeof st.gap === "number") gap.value = st.gap;
+  }
+  const auto = sw.classList.contains("on");
+  gap.disabled = !auto;
+  document.getElementById("ai-gap-val").textContent = (+gap.value) + "s";
+  document.getElementById("ai-mode-lbl").textContent = auto ? "Auto after pause" : "Manual: tap Answer now";
+  document.getElementById("ai-now-btn").classList.toggle("ai-primary", !auto);
+  const rel = ((gap.value - gap.min) / (gap.max - gap.min) * 100).toFixed(1);
+  gap.style.setProperty("--pct", rel + "%");
+}
+function aiSendMode() {
+  const auto = document.getElementById("ai-auto").classList.contains("on");
+  const gap = +document.getElementById("ai-gap").value;
+  aiModeLocalUntil = Date.now() + 2500;
+  sendCmd({cmd: "ai_mode", auto, gap});
+}
+function aiSetAuto() {
+  if (!recConnected() || !aiOnline()) { showToast("Overlay is offline", "warn"); return; }
+  const sw = document.getElementById("ai-auto");
+  sw.classList.toggle("on");
+  aiSendMode(); aiRenderMode(aiState, true);
+  const g = document.getElementById("ai-gap").value;
+  showToast(sw.classList.contains("on") ? `Auto: answers after a ${g}s pause` : "Manual: answers only when you tap Answer now", "info");
+}
+function aiGapInput(el) {
+  aiModeLocalUntil = Date.now() + 2500;
+  document.getElementById("ai-gap-val").textContent = (+el.value) + "s";
+  const rel = ((el.value - el.min) / (el.max - el.min) * 100).toFixed(1);
+  el.style.setProperty("--pct", rel + "%");
+}
+function aiGapCommit(el) { aiSendMode(); }
+
+function aiAnswerNow() { if (aiRequireOn()) sendCmd({cmd: "ai_answer_now"}); }
+function aiNewChat()   { if (aiRequireOn()) { sendCmd({cmd: "ai_reset"}); showToast("New chat: earlier questions forgotten", "info"); } }
+function aiAsk() {
+  if (!aiRequireOn()) return;
+  const q = prompt("Question for the AI (answered as if the client asked it):");
+  if (q && q.trim()) sendCmd({cmd: "ai_ask", text: q.trim().slice(0, 2000)});
+}
+// Edit the answer from the phone: the laptop overlay updates while you type.
+// A NEW answer (next question) replaces the edited text, as usual.
+let aiEditing = false, aiEditTurn = null, aiEditTimer = null;
+const aiEditEl = document.getElementById("ai-edit");
+function aiEditSize() { aiEditEl.style.height = "auto"; aiEditEl.style.height = aiEditEl.scrollHeight + "px"; }
+function aiEditToggle() {
+  if (aiEditing) { aiEditDone(true); return; }
+  if (!aiRequireOn()) return;
+  if (!aiState.answer) { showToast("No answer to edit yet", "warn"); return; }
+  aiEditing = true; aiEditTurn = aiState.turn;
+  aiEditEl.value = aiState.answer;
+  document.getElementById("ai-a-wrap").hidden = true;
+  aiEditEl.hidden = false;
+  document.getElementById("ai-scroll").classList.add("editing");
+  const b = document.getElementById("ai-edit-btn"); b.textContent = "✓"; b.classList.add("on");
+  aiEditSize(); aiEditEl.focus();
+}
+function aiEditSend() {
+  clearTimeout(aiEditTimer); aiEditTimer = null;
+  if (aiEditing) sendCmd({cmd: "ai_edit", turn: aiEditTurn, text: aiEditEl.value.slice(0, 6000)});
+}
+function aiEditDone(send) {
+  if (send) aiEditSend();
+  clearTimeout(aiEditTimer); aiEditTimer = null;
+  aiEditing = false; aiEditTurn = null;
+  aiEditEl.hidden = true;
+  document.getElementById("ai-a-wrap").hidden = false;
+  document.getElementById("ai-scroll").classList.remove("editing");
+  const b = document.getElementById("ai-edit-btn"); b.textContent = "✎"; b.classList.remove("on");
+  aiRender();
+}
+function aiEditCheck(st, on) {
+  if (!aiEditing) return;
+  if (!on) { aiEditDone(false); return; }
+  if (st.answer && st.turn !== aiEditTurn) {          // the next question's answer arrived
+    aiEditDone(false);
+    showToast("New answer replaced your edit", "info");
+  }
+}
+aiEditEl.addEventListener("input", () => {
+  aiEditSize();
+  clearTimeout(aiEditTimer);
+  aiEditTimer = setTimeout(aiEditSend, 350);
+});
+
+async function aiCopy() {
+  const ans = aiState && aiState.answer;
+  if (!ans) { showToast("No answer yet", "warn"); return; }
+  const ok = await copyTextToClipboard(ans.replace(/\*\*/g, ""));
+  showToast(ok ? "📋 Answer copied" : "Copy blocked: select the text instead", ok ? "success" : "warn");
+}
+
+// meeting context
+const aiCtxText = document.getElementById("ai-ctx-text");
+aiCtxText.value = localStorage.getItem(AI_CTX_KEY) || "";
+aiCtxText.addEventListener("input", () => {
+  localStorage.setItem(AI_CTX_KEY, aiCtxText.value);
+  aiRenderCtxSync();
+});
+function aiRenderCtxSync() {
+  const text = aiCtxText.value;
+  document.getElementById("ai-ctx-count").textContent = `${text.length.toLocaleString()} / 20,000 chars`;
+  const el = document.getElementById("ai-ctx-sync"), btn = document.getElementById("ai-ctx-btn");
+  let msg = "", cls = "", synced = false;
+  if (!aiOnline()) { msg = "Overlay offline: send when it is open"; cls = "warn"; }
+  else if (aiState.ctx_hash === aiHash(text)) { msg = text ? "✓ On the laptop" : "No context on the laptop"; cls = "ok"; synced = true; }
+  else { msg = "Not sent yet"; cls = "warn"; }
+  el.textContent = msg; el.className = cls;
+  btn.textContent = synced || !text ? "📝 Context" : "📝 Context •";
+}
+function aiOpenContext()  { aiRenderCtxSync(); document.getElementById("ai-ctx-modal").classList.add("open"); }
+function aiCloseContext() { document.getElementById("ai-ctx-modal").classList.remove("open"); }
+function aiClearContext() {
+  if (aiCtxText.value && !confirm("Clear the meeting context?")) return;
+  aiCtxText.value = ""; localStorage.setItem(AI_CTX_KEY, ""); aiRenderCtxSync();
+}
+function aiSendContext() {
+  if (!recConnected()) { showToast("Connect to the overlay first", "warn"); return; }
+  if (!aiOnline()) { showToast("Overlay is offline. Open SpeakerNotes, then send", "warn"); sendCmd({cmd: "ai_hello"}); return; }
+  const text = aiCtxText.value.slice(0, 20000);
+  sendCmd({cmd: "ai_context", text});
+  showToast("Context sent to the laptop", "success");
+  aiCloseContext();
+}
+
+// keep the editor clear of the (taller) control panel
+if (window.ResizeObserver) {
+  new ResizeObserver(() => document.documentElement.style.setProperty("--rc-h", remoteBar.offsetHeight + "px"))
+    .observe(remoteBar);
+}
+aiRender();
+
 function showToast(msg, type = "info") {
   const box = document.getElementById("toast-box");
   if (!box) return;
@@ -2156,5 +3130,32 @@ window.addEventListener("keydown", (e) => {
   }
 });
 </script>
+<dialog id="share-dialog" aria-labelledby="share-title">
+  <header class="share-header">
+    <h2 id="share-title">Share my screen</h2>
+  </header>
+  <div class="share-preview-area">
+    <div class="share-source">
+      <button type="button" class="share-btn primary" id="share-pick" autofocus>Choose what to share</button>
+      <button type="button" class="share-btn" id="share-full" hidden>Reset snip</button>
+    </div>
+    <p class="share-help" id="share-tip">Choose the tab or window you want the presenter to see.</p>
+    <div id="share-stage" hidden>
+      <video id="share-preview" muted autoplay playsinline></video>
+      <div id="share-box" hidden></div>
+    </div>
+  </div>
+  <footer class="share-footer">
+    <p id="share-status" role="status"></p>
+    <div class="share-actions">
+      <button type="button" class="share-btn primary" id="share-start" disabled>Start sharing</button>
+      <button type="button" class="share-btn" id="share-float" hidden>Floating preview</button>
+      <button type="button" class="share-btn" id="share-minimize" hidden>Hide controls</button>
+      <button type="button" class="share-btn" id="share-close">Close</button>
+    </div>
+  </footer>
+</dialog>
+<video id="share-monitor" muted autoplay playsinline aria-hidden="true"></video>
+<script src="screen-share.js?v=5"></script>
 </body>
 </html>

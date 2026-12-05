@@ -59,6 +59,8 @@ No admin. No elevated privileges. No side effects on the rest of the system.
 - **Rich note formatting** — `#` headings, `##` subheadings, `**bold**`, `- bullets`, `> speaker prompts`
 - **Speaker prompt boxes** — `>` lines render as a distinct highlighted callout box, separate from the main notes
 - **Teleprompter mode** — auto-scroll with live word highlight, comfortable reading pace
+- **Record laptop audio → transcript on your phone** — tap Record in the phone UI, tap again to stop; the text lands in the phone's clipboard
+- **Live AI answers** — switch on from the phone; each client question gets a Gemini / Groq / NVIDIA Nemotron answer at the top of your notes
 - **Slide switcher** — sidebar logs panel lists all slide titles; click to jump
 - **Resize + drag** — 8-direction resize handles, drag from title bar
 - **Opacity control** — adjustable from the settings popup
@@ -67,6 +69,46 @@ No admin. No elevated privileges. No side effects on the rest of the system.
 - **No admin, no DLL injection, no external drivers**
 
 ---
+
+## Record laptop audio → transcript in your phone's clipboard
+
+| Step | What happens |
+|---|---|
+| Tap **🎙 Record Audio** in the phone UI's Control Panel | The overlay captures what the laptop is *playing* (speakers / headphones, not the mic) and shows a blinking `● REC` badge |
+| Tap **Stop & Copy** | The transcript is sent to the phone and copied to its clipboard |
+
+- **Needs:** `pip install vosk pyaudiowpatch` (both are in `requirements.txt`, and `build_exe.ps1` bundles them into the exe).
+- **Speech model:** downloaded automatically on first use (~40 MB, `vosk-model-small-en-us-0.15`) and unpacked next to `overlay.py` / the exe. Change it with `VOSK_MODEL_NAME` or `VOSK_MODEL` in `.env`.
+- **Where the audio goes:** nowhere. Recognition runs on the laptop; only the finished text travels over your sync channel, and the phone deletes it from Firebase after copying.
+- **If the browser blocks the automatic copy** (it must start during your tap), the transcript is shown with a Copy button instead.
+- **Stop from the laptop:** click the `● REC` badge. Tapping Stop on the phone afterwards still fetches the text. A forgotten recording stops itself after 3 hours.
+- **Accuracy:** Vosk's small model is fast and offline but rough: lowercase words, no real punctuation, weaker on accents and crosstalk.
+
+---
+
+## Live AI answers (phone switch → Gemini / Groq / NVIDIA)
+
+When the client asks something, the answer appears at the **top of your normal notes card**, cloaked like the rest of the overlay and mirrored to the phone.
+
+| Step | What happens |
+|---|---|
+| ⚙ → **AI ANSWERS** on the laptop | Pick Gemini, Groq or NVIDIA, paste the API key, **Test**, **Save** |
+| 📝 **Context** in the phone's Control Panel | Before the meeting: who the client is, the role or deal, what to stress. Sent to the laptop |
+| **✦ AI answers** switch on the phone | The laptop listens to the call audio and collects what the client says |
+| **Manual** (default) / **Auto** switch + seconds slider | Manual: nothing is sent until you tap **Answer now**, then everything the client said since the last answer goes to the API. Auto: an answer starts once the client has paused for the slider's seconds (default 4 s) |
+| Switch off | Listening stops and the transcript and answer are wiped from Firebase |
+
+- **Only the client is answered.** It captures what the laptop *plays* (WASAPI loopback). The mic is never opened, so your own voice can't trigger it. Use headphones or speakers as the Windows default output.
+- In Auto mode, one-to-two-word turns ("okay", "yeah") are ignored. If the AI decides a turn needs no reply, the previous answer stays on screen. A question split by a pause is merged.
+- **Phone buttons:** ↻ Answer now (don't wait for the pause), ⌨ Ask (type a question), New chat (forget earlier Q/A), 📋 copy. The laptop's status bar has a **✦ AI** button too. The ↻ / ✕ on the panel re-answer / hide.
+- **Key storage:** `%APPDATA%\SpeakerNotes\settings.json`, encrypted with Windows DPAPI (only your Windows account can read it). Same for `python overlay.py` and the exe, survives rebuilds, never in git or `dist/`. `GEMINI_API_KEY` / `GROQ_API_KEY` in `.env` are a fallback.
+- **Models:** defaults are `gemini-3.5-flash`, `openai/gpt-oss-120b` (Groq) and `nvidia/nemotron-3.5-lightning-30b-a3b` (NVIDIA, free key at build.nvidia.com, ~40 requests/min). For better answers on NVIDIA try `nvidia/nemotron-3-super-120b-a12b`; thinking is switched off for Nemotron so it answers straight away. Model IDs change often: **Test** checks the key and lists what the key can use. For the shortest delay try `gemini-3.5-flash-lite`.
+- **While AI is on, the answer fills the whole notes card** (notes and slide previews come back when AI is switched off). **✎ on the phone** edits the answer on the laptop as you type; the next answer replaces the edited text.
+- **Overlay shows the answer only;** the phone shows question + answer. A gold box on the phone's answer marks the part the overlay is showing; drag the gold bar on the rail beside it (or ▲ ▼) to scroll the overlay from the phone. Scrolling the phone's own copy never moves the laptop.
+- **Speed:** in Auto mode the answer starts the slider's seconds + the model's first-word time after the client stops; in Manual mode, the first-word time after you tap. Thinking is set to the lowest level (`minimal` on Gemini, `low` on Groq), the connection is opened when AI is switched on and kept alive, and an answer already streaming is not thrown away when the client adds a few words. The panel header shows `FIRST WORD IN x.xs` after each answer.
+- **If it misbehaves:** `ai_debug.log` next to `overlay.py` / the exe records timings and errors for every turn (never the transcript). No reply for 12 s shows an error instead of hanging.
+- **Speech-to-text** is Vosk (offline, the same model as Record Audio). It is rough on names and jargon; the prompt tells the model to infer.
+- **What leaves the laptop:** the client's transcribed words + your context + your notes go to the API provider. While AI is on, the latest question/answer sits in `overlay/ai_state` in your Firebase DB (test-mode rules = readable by anyone with the URL). Context sent from the phone passes through `overlay/command` once.
 
 ## AI Copilot mode (100% on-device)
 
@@ -197,6 +239,9 @@ Regular paragraph text. **Bold inline.**
 
 ```
 overlay.py              # Main application — OverlayApp class
+recorder.py             # Record Audio: WASAPI loopback capture -> Vosk transcript
+live_answer.py          # AI answers: loopback -> Vosk -> client turn -> streamed Gemini/Groq answer
+ai_config.py            # AI settings: provider, model, DPAPI-encrypted key, meeting context
 copilot/                # Local, on-device AI copilot (capture, transcribe, LLM)
   capture.py            # WASAPI loopback audio capture
   transcriber.py        # faster-whisper STT (RealtimeSTT + Silero VAD)
@@ -238,3 +283,15 @@ copilot_profile.example.md  # Template for your private résumé summary
 ## License
 
 MIT
+
+## Share a browser screen with the overlay
+
+Connect both devices to the same Firebase database. In the web client, click **Share my screen**, choose a screen, window, or tab, and click **Start sharing**. The shared screen opens automatically in the Windows overlay. Drag across the preview to share a live snip. A yellow box always marks what the presenter sees, and everything outside it is dimmed. Click **Reset snip** to return to the full screen, window, or tab. A snip is sent at its own pixel size, so a small snip stays sharp on the overlay instead of being stretched.
+
+When sharing starts, Chrome and Edge open a small always-on-top **floating view**. It shows the whole source with the yellow box, so you can see what is visible while you work in other tabs or apps. Drag inside it to move the box, or use **Full source** and **Stop**. If you share your whole display, keep the floating view outside the box. **Hide controls** reopens the floating view if you closed it. In browsers without it, **Floating view** shows the shared picture instead. When sharing a tab, Chrome's **Share this tab instead** button switches the share to the tab you are on. Return to **Manage screen share** to adjust the snip or stop sharing. The presenter can also end the share with **Stop viewing**.
+
+The dialog shows what is being sent, for example `1920×1080 · 30 fps · 2.1 Mbps`, and says when the network or CPU is limiting quality. The overlay header shows the received size and frame rate.
+
+On a scaled display (125%, 150%, 200%…), Windows enlarges the overlay, which would blur the shared screen. The overlay therefore draws the video in a separate window that is DPI-aware and sits exactly over the video area, so it shows at the screen's real resolution. Like the overlay, that window is excluded from screen capture; if Windows cannot exclude it, the overlay shows the video itself instead. Overlay menus or popups that open over the video switch back to the overlay's own view while they are open.
+
+One live share is supported per Firebase database. Use a trusted Firebase room. Anyone with write access to its `overlay/screen_share` path can publish a share offer. Firebase carries connection details, and WebRTC carries the video. Set `TURN_URL`, `TURN_USERNAME`, and `TURN_PASSWORD` in the desktop app environment when your network requires a TURN relay. Deploy the full `phone_ui` web client, including the snip worker.

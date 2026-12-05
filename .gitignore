@@ -48,3 +48,10 @@ dist/
 # Session scratch / helper scripts (not part of the project)
 _*
 New Text Document.txt
+
+# Record Audio: partial speech-model downloads
+*.zip.part
+*.unpack/
+
+# AI answers: timing / error log written next to the app
+ai_debug.log*

@@ -3,13 +3,17 @@ websockets>=11,<17
 # image notes — decode/scale photos embedded from the phone editor (JPEG/PNG/etc.)
 # Without it the overlay can only render PNG/GIF; phone photos are JPEG, so keep it.
 pillow>=10,<12
-# voice sync (optional — only needed for the 🎤 SYNC feature)
+# record system audio -> transcript (the phone UI's "Record Audio" button).
+# Offline speech recognition + WASAPI loopback capture; both are small. The
+# speech model (~40 MB) downloads itself the first time you record.
 vosk>=0.3.45
+pyaudiowpatch>=0.2.12
+# voice sync (optional — only needed for the 🎤 SYNC feature; also uses vosk)
 sounddevice>=0.4.6
 # AI copilot (optional — only needed for the ✦ COPILOT feature)
 # WASAPI loopback capture, live STT (faster-whisper via RealtimeSTT), global hotkey.
 # The local LLM runs in Ollama (installed separately: https://ollama.com).
-pyaudiowpatch>=0.2.12
+# (also needs pyaudiowpatch, listed above)
 RealtimeSTT>=1.0.2
 faster-whisper>=1.1          # transcription backend (CTranslate2); not pulled by RealtimeSTT 1.x
 silero-vad>=5                # VAD model for RealtimeSTT 1.x (else it hangs on a torch-hub download)
@@ -17,3 +21,4 @@ numpy>=1.24                  # audio downmix in copilot/capture.py (direct impor
 keyboard>=0.13.5
 # GPU (optional, big speedup): install a CUDA torch build for your card and the
 # CTranslate2 CUDA runtime; the copilot auto-falls back to CPU otherwise.
+aiortc>=1.14,<2

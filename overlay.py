@@ -68,6 +68,9 @@ class OverlayApp:
         self._fb_presence_val = None     # last phone heartbeat value seen
         self._fb_presence_at  = 0        # local time that heartbeat last changed (peer-present)
         self._last_cmd_ts     = 0        # timestamp of the last processed remote command
+        self._rec             = None     # SystemAudioRecorder, created on first use
+        self._rec_req_id      = ""       # phone request id of the current / last recording
+        self._rec_blink       = None     # after() id of the REC badge blink
         self._editing       = False      # active-card edit mode flag
         self._live_after    = None       # debounce id for live edit broadcasts
         self._ws_clients    = set()      # connected local-WS clients
@@ -121,8 +124,38 @@ class OverlayApp:
         self._copilot_think_open  = False  # THINKING section started this answer?
         self._copilot_answer_open = False  # ANSWER section started this answer?
 
+        # ── Live AI answers (client audio -> Gemini/Groq; toggled from the phone) ──
+        self._ai_engine     = None       # live_answer.LiveAnswerEngine while ON
+        self._ai_on         = False
+        self._ai_state      = "off"      # off|loading|downloading|listening|thinking|answering
+        self._ai_detail     = ""         # device name / download % / provider info
+        self._ai_error      = ""         # last error, shown until the next answer
+        self._ai_listen_err = ""         # why the audio listener stopped (needs off/on)
+        self._ai_question   = ""         # client turn being / last answered
+        self._ai_answer     = ""         # answer text so far
+        self._ai_pending_q  = ""         # question being answered (shown once tokens arrive)
+        self._ai_heard      = ""         # live words of the client turn in progress
+        self._ai_turn       = 0          # newest engine turn id
+        self._ai_shown      = 0          # turn id whose answer is on screen
+        self._ai_note       = ""         # "0.9s" / "no reply needed" after a turn
+        self._ai_speaking   = False      # client words arriving right now
+        self._ai_view       = (0.0, 1.0) # visible part of the answer panel (yview)
+        self._ai_view_turn  = -1         # answer whose scroll position is kept
+        self._ai_full       = False      # AI answer owns the whole notes card
+        self._ai_edit_turn  = -1         # answer the phone has edited (streaming can't overwrite it)
+        self._ai_think_t0   = 0.0        # when the current THINKING started
+        self._ai_log_fn     = None       # live_answer.make_logger(), created on first use
+        self._ai_paint_after = None      # throttled panel repaint
+        self._ai_cfg_cache  = None       # ai_config.load() snapshot
+        self._ai_pub_lock    = threading.Lock()
+        self._ai_pub_pending = None      # newest ai_state payload waiting to be sent
+        self._ai_pub_busy    = False
+
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
 
+        self._quitting = False
+        self._share = None
+        self._last_share_id = None
         self._setup_window()
         self._build_ui()
         self._cloak(self.root)
@@ -131,6 +164,7 @@ class OverlayApp:
         self._tick_timer()
         self.root.focus_force()
         self._register_global_hotkey()
+        self.root.after(15000, self._ai_heartbeat)
 
     # ── WINDOW ───────────────────────────────────────────────────────────────
 
@@ -170,6 +204,8 @@ class OverlayApp:
         inner = window.winfo_id()
         hwnd  = ctypes.windll.user32.GetParent(inner) or inner
         ret   = self._user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        if window is self.root:
+            self._capture_excluded = bool(ret)
         if ret == 0:
             err = ctypes.get_last_error()
             print(f"WARNING: screen-capture cloaking failed "
@@ -182,6 +218,12 @@ class OverlayApp:
         if getattr(self, "_quitting", False):
             return                       # idempotent — ignore a second close event
         self._quitting = True
+        if self._share:
+            self._share.stop.set()
+        if self._rec is not None:
+            self._rec.abort()            # release the audio device; don't wait
+        if self._ai_engine is not None:
+            self._ai_engine.stop()       # release the loopback device, stop any answer
         try:
             if self._copilot_active:
                 self._stop_copilot(set_notes_tab=False)
@@ -263,6 +305,12 @@ class OverlayApp:
                                   font=(LABEL, 8, "bold"), padx=5, cursor="hand2")
         self._ro_badge.bind("<Button-1>", lambda e: self._toggle_readonly())
 
+        # System-audio recording indicator (phone "Record" button): packed only
+        # while recording. Click it to stop from the laptop.
+        self._rec_badge = tk.Label(left, text="● REC", bg=C["bar"], fg=C["red"],
+                                   font=(LABEL, 8, "bold"), padx=5, cursor="hand2")
+        self._rec_badge.bind("<Button-1>", lambda e: self._rec_stop_local())
+
         # Right cluster
         right = tk.Frame(bar, bg=C["bar"])
         right.pack(side="right", padx=(0, 14))
@@ -315,6 +363,127 @@ class OverlayApp:
         self._live_label.pack(side="left", padx=(3, 0))
 
     # ── BODY ─────────────────────────────────────────────────────────────────
+
+    def _on_fb_share(self, value, version):
+        from screen_receiver import active_share
+
+        share = active_share(value)
+        snapshot = dict(share) if share else None
+        self.root.after(0, lambda: self._apply_screen_share(snapshot, version))
+
+    def _apply_screen_share(self, share, version):
+        from screen_receiver import ScreenReceiver
+        from PIL import ImageTk
+
+        if self._sync_version != version or self._quitting:
+            return
+        if self._share:
+            if share and self._share.id == share["id"]:
+                self._share.expires = share["expires"]
+                return
+            self._share.stop.set()
+        if (not share or self._last_share_id == share["id"] or share.get("answer")
+                or not self._capture_excluded):
+            return
+        self._last_share_id = share["id"]
+        receiver = self._share = ScreenReceiver(self._firebase_url, share)
+        panel = tk.Frame(self._body, bg="black")
+        panel.place(relwidth=1, relheight=1)
+        header = tk.Frame(panel, bg=C["bar"])
+        header.pack(fill="x")
+        tk.Label(header, text="Shared screen", bg=C["bar"], fg=C["on_s"]).pack(side="left", padx=10)
+
+        def dismiss():
+            receiver.dismissed = True
+            receiver.stop.set()
+
+        tk.Button(header, text="Stop viewing", command=dismiss).pack(side="right")
+        info = tk.Label(header, text="", bg=C["bar"], fg=C["on_sv"], font=(LABEL, 7))
+        info.pack(side="right", padx=8)
+        # No border or padding: the receiver scales each frame to exactly this area.
+        image = tk.Label(panel, bg="black", fg="white", text="Connecting to the shared screen…",
+                         bd=0, padx=0, pady=0, highlightthickness=0)
+        image.pack(fill="both", expand=True)
+        threading.Thread(target=receiver.run, name="screen-receiver", daemon=True).start()
+        # On a scaled display Windows enlarges this whole window, halving the
+        # video's resolution at 200%. A capture-excluded DPI-aware popup kept
+        # over the video area shows it at the screen's real resolution instead.
+        view = None
+        try:
+            from crisp_view import CrispView
+            owner = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            view = CrispView.create(owner)
+            if view and view.scale() < 1.05:     # Windows is not scaling the overlay
+                view.destroy()
+                view = None
+        except Exception as exc:  # noqa: BLE001 - the Tk view below still works
+            print(f"[Screen share] Sharp view unavailable: {type(exc).__name__}: {exc}")
+            view = None
+        photo = None
+        shown = None
+        info_at = 0.0
+
+        def covered():
+            """Something of the overlay's own (a menu, a popup) is over the video.
+            Samples stay clear of the edges, where the resize grips sit. Other
+            apps' windows (None here) stack above the popup anyway."""
+            x, y = image.winfo_rootx(), image.winfo_rooty()
+            w, h = image.winfo_width(), image.winfo_height()
+            hits = (image.winfo_containing(x + w * fx // 4, y + h * fy // 4)
+                    for fx, fy in ((2, 2), (1, 1), (3, 1), (1, 3), (3, 3)))
+            return any(hit is not None and hit is not image for hit in hits)
+
+        def paint():
+            nonlocal photo, shown, info_at
+            if (receiver.done or receiver.stop.is_set() or self._sync_version != version or
+                    time.time() * 1000 >= receiver.expires or not self._capture_excluded):
+                receiver.stop.set()
+                if view:
+                    view.destroy()
+                if self._share is receiver:
+                    self._share = None
+                panel.destroy()
+                return
+            width, height = image.winfo_width(), image.winfo_height()
+            visible = image.winfo_viewable() and width > 1 and height > 1
+            # Until the first frame, the label's "Connecting…" text stays visible.
+            sharp = view is not None and visible and receiver.frame is not None and not covered()
+            if sharp:
+                view.place(image.winfo_rootx(), image.winfo_rooty(), width, height,
+                           float(self.root.attributes("-alpha")))
+                receiver.want_bgrx = True
+                receiver.set_target(*view.size)
+            else:
+                if view:
+                    view.hide()
+                if visible:
+                    receiver.set_target(width, height)
+            frame = receiver.frame
+            if frame and frame[0] != shown and visible:
+                # Frames arrive already scaled to the video area, off the UI thread.
+                if sharp:
+                    if frame[2] is not None:
+                        view.show(*frame[1].size, frame[2])
+                        shown = frame[0]
+                else:
+                    # Pasting into the same Tk image is cheaper than making a new one.
+                    bitmap = frame[1]
+                    if photo is not None and (photo.width(), photo.height()) == bitmap.size:
+                        photo.paste(bitmap)
+                    else:
+                        photo = ImageTk.PhotoImage(bitmap)
+                        image.configure(image=photo, text="")
+                    shown = frame[0]
+            now = time.monotonic()
+            if receiver.source_size and now - info_at >= 0.5:
+                info_at = now
+                width, height = receiver.source_size
+                text = f"{width}×{height} · {receiver.fps:.0f} fps"
+                if info.cget("text") != text:
+                    info.configure(text=text)
+            self.root.after(15, paint)
+
+        paint()
 
     def _build_body(self):
         self._body = tk.Frame(self.root, bg=C["bg"])
@@ -443,6 +612,15 @@ class OverlayApp:
             padx=10, pady=4)
         self._voice_btn.pack(side="left", padx=(6, 0))
 
+        # Live AI answers on/off (also toggled from the phone's Control Panel)
+        self._ai_btn = tk.Button(
+            right, text="✦  AI", command=lambda: self._ai_set(not self._ai_on),
+            bg=C["card_act"], fg=C["on_sv"], bd=0, font=(LABEL, 8, "bold"),
+            cursor="hand2", relief="flat",
+            activebackground=C["gold"], activeforeground=C["bg"],
+            padx=10, pady=4)
+        self._ai_btn.pack(side="left", padx=(6, 0))
+
         # Auto-scroll speed (words per minute)
         tk.Label(right, text="SPEED", bg=C["bar"], fg=C["muted"],
                  font=(LABEL, 7, "bold")).pack(side="left", padx=(12, 4))
@@ -510,8 +688,9 @@ class OverlayApp:
         # inner content frame
         inner = tk.Frame(ac_outer, bg=C["card_act"])
         inner.grid(row=0, column=1, sticky="nsew")
-        inner.grid_rowconfigure(1, weight=1)
+        inner.grid_rowconfigure(2, weight=1)     # row 1 = AI answer panel, row 2 = notes
         inner.grid_columnconfigure(0, weight=1)
+        self._card_inner = inner
 
         self._manuscript_lbl = tk.Label(
             inner, text="", bg=C["card_act"],
@@ -529,7 +708,8 @@ class OverlayApp:
             spacing2=4, spacing3=4,
             selectbackground=C["outline"],
             insertwidth=0)
-        self.text.grid(row=1, column=0, sticky="nsew")
+        self.text.grid(row=2, column=0, sticky="nsew")
+        self._ai_build_panel(inner)
         self.text.bind("<Button-1>", self._on_text_click)
         self.text.bind("<B1-Motion>", self._on_text_motion)
 
@@ -874,6 +1054,10 @@ class OverlayApp:
         self._update_statusbar()
         self._update_progress()
         self._build_autoscroll_words()
+        if getattr(self, "_ai_full", False):         # AI answer owns the card
+            self._prev_card.grid_remove()
+            self._next_card.grid_remove()
+            self._manuscript_lbl.config(text="✦  AI ANSWER")
 
     def _update_statusbar(self):
         title = self._extract_title(self.slides[self.current]) or ""
@@ -1316,6 +1500,39 @@ class OverlayApp:
             req_id = data.get("req_id", "")
             threading.Thread(target=self._capture_and_send_screenshot,
                              args=(req_id,), daemon=True).start()
+        elif cmd == "rec_start":
+            self._rec_start(str(data.get("req_id", ""))[:64])
+        elif cmd == "rec_stop":
+            self._rec_stop(str(data.get("req_id", ""))[:64])
+        elif cmd == "ai_toggle":
+            self._ai_set(bool(data.get("on")))
+        elif cmd == "ai_answer_now":
+            if self._ai_engine is not None:
+                self._ai_engine.answer_now()
+        elif cmd == "ai_ask":
+            q = data.get("text")
+            if isinstance(q, str) and q.strip() and self._ai_engine is not None:
+                self._ai_engine.ask(q[:2000])
+        elif cmd == "ai_reset":
+            self._ai_reset()
+        elif cmd == "ai_dismiss":
+            self._ai_dismiss()
+        elif cmd == "ai_edit":
+            text, turn = data.get("text"), data.get("turn")
+            if isinstance(text, str):
+                self._ai_edit(text, turn if isinstance(turn, int) else None)
+        elif cmd == "ai_scroll":
+            self._ai_scroll(data)
+        elif cmd == "ai_mode":
+            gap = data.get("gap")
+            self._ai_set_mode(bool(data.get("auto")),
+                              gap if isinstance(gap, (int, float)) else None)
+        elif cmd == "ai_context":
+            text = data.get("text")
+            if isinstance(text, str):
+                self._ai_set_context(text)
+        elif cmd == "ai_hello":
+            self._ai_publish()
 
     def _scroll_text(self, delta):
         units = max(1, min(50, abs(delta)))
@@ -1466,6 +1683,101 @@ class OverlayApp:
         except Exception as e:
             print(f"[Screenshot] Error: {type(e).__name__}: {e}")
 
+    # ── SYSTEM-AUDIO RECORDING (phone "Record" button) ───────────────────────
+    # rec_start: capture what the PC is playing (WASAPI loopback, not the mic)
+    # and transcribe it offline with Vosk. rec_stop: send the transcript back to
+    # the phone, which copies it to the phone's clipboard. Capture, speech
+    # recognition and network writes all run on worker threads; only the badge
+    # is touched on the tk thread.
+
+    def _rec_start(self, req_id):
+        try:
+            from recorder import SystemAudioRecorder
+        except Exception as e:                       # noqa: BLE001
+            print(f"[Rec] recorder import failed: {type(e).__name__}: {e}")
+            self._rec_publish_async("rec_status", {
+                "req_id": req_id, "state": "error",
+                "detail": "Recorder is missing from this build of the overlay"})
+            return
+        if self._rec is None:
+            self._rec = SystemAudioRecorder(_app_dir())
+        self._rec_req_id = req_id
+        if self._rec.active:
+            # Phone page reloaded mid-recording: keep going under the new id.
+            self._rec_publish_async("rec_status", {
+                "req_id": req_id, "state": "recording", "detail": ""})
+            return
+        print(f"[Rec] start {req_id}")
+        self._rec.start(lambda state, detail="", rid=req_id:
+                        self._rec_on_status(rid, state, detail))
+
+    def _rec_on_status(self, req_id, state, detail):
+        """Runs on the recorder thread."""
+        print(f"[Rec] {state} {detail}")
+        if state == "stopped":
+            self.root.after(0, lambda: self._rec_show_badge(False))
+            return                                   # the transcript is the answer
+        if req_id != self._rec_req_id:
+            req_id = self._rec_req_id                # adopted by a reloaded phone page
+        self._rec_publish("rec_status", {"req_id": req_id, "state": state,
+                                         "detail": detail})
+        self.root.after(0, lambda on=(state == "recording"): self._rec_show_badge(on))
+
+    def _rec_stop(self, req_id):
+        threading.Thread(target=self._rec_finish, args=(req_id,),
+                         name="rec-finish", daemon=True).start()
+
+    def _rec_stop_local(self):
+        """REC badge clicked: stop now. The phone's Stop still gets the text."""
+        if self._rec is not None:
+            threading.Thread(target=self._rec.stop, name="rec-finish",
+                             daemon=True).start()
+
+    def _rec_finish(self, req_id):
+        """Runs on a worker thread: stop, then hand the transcript to the phone."""
+        if self._rec is not None and req_id and req_id == self._rec_req_id:
+            text, err = self._rec.stop()             # idempotent: repeats re-send it
+        else:
+            text, err = "", "The overlay was not recording (was it restarted?)"
+        print(f"[Rec] stop {req_id}: {len(text.split())} words"
+              + (f", error: {err}" if err else ""))
+        self._rec_publish("transcript", {"req_id": req_id, "text": text, "error": err})
+
+    def _rec_publish_async(self, node, payload):
+        threading.Thread(target=self._rec_publish, args=(node, payload),
+                         name="rec-publish", daemon=True).start()
+
+    def _rec_publish(self, node, payload):
+        """Send to the phone over whichever channel is up (worker thread)."""
+        payload = {**payload, "ts": time.time()}
+        try:
+            if self._sync_mode == "firebase" and self._firebase_url:
+                r = self._fb_session().put(f"{self._firebase_url}/overlay/{node}.json",
+                                           data=json.dumps(payload), timeout=10)
+                if not r.ok:
+                    print(f"[Rec] {node} push failed: HTTP {r.status_code}")
+            if self._ws_loop and self._ws_clients:
+                msg = json.dumps({"type": node, **payload})
+                self._ws_loop.call_soon_threadsafe(self._ws_broadcast, msg)
+        except Exception as e:                       # noqa: BLE001
+            print(f"[Rec] {node} push failed: {type(e).__name__}: {e}")
+
+    def _rec_show_badge(self, on):
+        if self._rec_blink is not None:
+            self.root.after_cancel(self._rec_blink)
+            self._rec_blink = None
+        if not on:
+            self._rec_badge.pack_forget()
+            return
+        self._rec_badge.config(fg=C["red"])
+        self._rec_badge.pack(side="left", padx=(8, 0))
+        self._rec_blink_tick()
+
+    def _rec_blink_tick(self):
+        lit = self._rec_badge.cget("fg") == C["red"]
+        self._rec_badge.config(fg=C["bar"] if lit else C["red"])
+        self._rec_blink = self.root.after(700, self._rec_blink_tick)
+
     def start_firebase_sync(self, db_url):
         self._firebase_url  = db_url.rstrip("/")
         self._sync_version += 1
@@ -1484,6 +1796,12 @@ class OverlayApp:
             threading.Thread(target=self._firebase_stream,
                              args=(self._firebase_url, node, handler, v),
                              name=f"fb-{node}", daemon=True).start()
+        self._last_share_id = None
+        threading.Thread(target=self._firebase_stream,
+                         args=(self._firebase_url, "screen_share",
+                               lambda value: self._on_fb_share(value, v), v),
+                         name="fb-screen-share", daemon=True).start()
+        self._ai_publish()   # overwrite any stale AI state a previous session left
 
     def _fb_session(self):
         """Shared keep-alive HTTP session for Firebase writes. Reusing the TLS
@@ -1944,6 +2262,8 @@ class OverlayApp:
             self._manuscript_lbl.config(
                 text="✦  COPILOT  ·  install deps: pip install -r requirements.txt")
             return
+        if self._ai_on:
+            self._ai_set(False)          # one AI at a time: both listen to the call
 
         # Copilot takes over the card — stop any teleprompter following / editing.
         self._stop_following()
@@ -2390,6 +2710,650 @@ class OverlayApp:
             self._copilot_hotkey = False
             self._copilot_hotkey_handle = None
 
+    # ── LIVE AI ANSWERS (client audio -> Gemini / Groq / NVIDIA, shown in the notes card) ──
+    # live_answer.LiveAnswerEngine listens to what the PC PLAYS (the client side
+    # of the call, never the mic), cuts the client's turns on pauses, and streams
+    # an answer from the API. The answer is painted into a panel at the top of
+    # the normal notes card (not the copilot view) and mirrored to the phone on
+    # overlay/ai_state. The phone's Control Panel turns it on and off and sends
+    # the pre-meeting context. Engine callbacks arrive on worker threads and are
+    # marshalled onto the tk thread by _ai_emit.
+
+    def _ai_cfg(self, reload=False):
+        if self._ai_cfg_cache is None or reload:
+            try:
+                import ai_config
+                cfg = ai_config.load()
+                cfg["ctx_hash"] = ai_config.context_hash(cfg["context"])
+            except Exception as e:                   # noqa: BLE001
+                print(f"[AI] settings unavailable: {type(e).__name__}: {e}")
+                cfg = {"provider": "gemini", "keys": {"gemini": ""}, "key_source": {},
+                       "models": {"gemini": ""}, "context": "", "ctx_hash": ""}
+            self._ai_cfg_cache = cfg
+        return self._ai_cfg_cache
+
+    def _ai_active_config(self):
+        """(provider, base_url, model, key) - called on the engine's threads."""
+        import ai_config
+        return ai_config.active(self._ai_cfg())
+
+    def _ai_context_snapshot(self):
+        """(meeting context, current notes) - called on the engine's threads."""
+        return self._ai_cfg().get("context", ""), "\n---\n".join(list(self.slides))
+
+    # ── on / off ──
+
+    def _ai_set(self, on):
+        if on and self._ai_on and self._ai_engine is not None and self._ai_engine.running:
+            self._ai_publish()                       # already running: just re-confirm
+            return
+        if self._ai_engine is not None:
+            self._ai_engine.stop()
+            self._ai_engine = None
+        self._ai_question = self._ai_answer = self._ai_heard = ""
+        self._ai_pending_q = self._ai_error = self._ai_detail = ""
+        self._ai_listen_err = self._ai_note = ""
+        self._ai_speaking = False
+        self._ai_edit_turn = -1
+        self._ai_turn = self._ai_shown = 0
+        if on:
+            if self._copilot_active:
+                self._stop_copilot()                 # one AI at a time
+            self._ai_on, self._ai_state = True, "loading"
+            cfg = self._ai_cfg(reload=True)
+            try:
+                from live_answer import LiveAnswerEngine, make_logger
+                if self._ai_log_fn is None:
+                    self._ai_log_fn = make_logger(_app_dir())
+                if not self._ai_active_config()[3]:
+                    self._ai_error = "No API key - open ⚙ settings → AI ANSWERS"
+                self._ai_log_fn(f"AI on - {cfg.get('provider')} / "
+                                f"{cfg.get('models', {}).get(cfg.get('provider'), '')}")
+                self._ai_engine = LiveAnswerEngine(_app_dir(), self._ai_active_config,
+                                                   self._ai_context_snapshot, self._ai_emit,
+                                                   log=self._ai_log_fn)
+                self._ai_engine.set_mode(cfg.get("auto", False), cfg.get("gap", 4.0))
+                self._ai_engine.start()
+            except Exception as e:                   # noqa: BLE001
+                self._ai_state = "error"
+                self._ai_error = f"AI module missing from this build ({type(e).__name__})"
+                print(f"[AI] start failed: {type(e).__name__}: {e}")
+        else:
+            self._ai_on, self._ai_state = False, "off"
+            if self._ai_log_fn is not None:
+                self._ai_log_fn("AI off")
+        self._ai_schedule_paint()
+        self._ai_publish()
+
+    def _ai_reset(self):
+        """New conversation: forget earlier Q/A and clear the panel."""
+        if self._ai_engine is not None:
+            self._ai_engine.reset()
+        self._ai_question = self._ai_answer = self._ai_pending_q = self._ai_error = ""
+        self._ai_note = ""
+        self._ai_shown = self._ai_turn       # answers of earlier turns are void
+        if self._ai_on and self._ai_state in ("thinking", "answering"):
+            self._ai_state = "listening"
+        self._ai_schedule_paint()
+        self._ai_publish()
+
+    def _ai_dismiss(self):
+        """Hide the current answer (the conversation memory is kept)."""
+        self._ai_question = self._ai_answer = self._ai_error = ""
+        self._ai_schedule_paint()
+        self._ai_publish()
+
+    def _ai_edit(self, text, turn=None):
+        """Phone edited the answer on screen. Ignored when a newer answer has
+        already replaced the one that was being edited."""
+        if not self._ai_on or (turn is not None and turn != self._ai_shown):
+            return
+        self._ai_answer = text[:6000]
+        self._ai_edit_turn = self._ai_shown
+        if self._ai_engine is not None and self._ai_question:
+            self._ai_engine.set_answer(self._ai_question, self._ai_answer)
+        self._ai_schedule_paint()
+        self._ai_publish()
+
+    def _ai_set_mode(self, auto, gap=None):
+        """Phone: manual (Answer now only) or auto after a `gap`-second pause."""
+        try:
+            import ai_config
+            ai_config.save(auto=auto, gap=gap)
+        except Exception as e:                       # noqa: BLE001
+            print(f"[AI] mode not saved: {type(e).__name__}: {e}")
+        cfg = self._ai_cfg(reload=True)
+        if self._ai_engine is not None:
+            self._ai_engine.set_mode(cfg.get("auto", False), cfg.get("gap", 4.0))
+        self._ai_schedule_paint()
+        self._ai_publish()
+
+    def _ai_set_context(self, text):
+        try:
+            import ai_config
+            ai_config.save(context=text)
+        except Exception as e:                       # noqa: BLE001
+            print(f"[AI] context not saved: {type(e).__name__}: {e}")
+            return
+        self._ai_cfg(reload=True)
+        print(f"[AI] meeting context updated ({len(text)} chars)")
+        self._ai_schedule_paint()
+        self._ai_publish()
+
+    # ── engine events ──
+
+    def _ai_emit(self, event, **data):
+        """Engine worker threads -> tk thread."""
+        try:
+            self.root.after(0, lambda: self._ai_on_event(event, data))
+        except (RuntimeError, tk.TclError):
+            pass                                     # window already gone
+
+    def _ai_on_event(self, event, d):
+        if not self._ai_on:
+            return
+        if event == "status":
+            st = d.get("state", "")
+            if st == "error":
+                self._ai_state, self._ai_error = "error", str(d.get("detail", ""))
+                self._ai_listen_err = self._ai_error
+            else:
+                self._ai_state, self._ai_detail = st, str(d.get("detail", ""))
+        elif event == "heard":
+            self._ai_heard = " ".join(x for x in (d.get("pending"), d.get("partial")) if x)
+            self._ai_speaking = bool(d.get("partial"))
+        elif event == "turn":
+            # The previous answer stays on screen until a newer one has text:
+            # a turn that needs no reply ([skip]) then never blanks the panel.
+            self._ai_turn = d.get("turn", 0)
+            self._ai_pending_q = str(d.get("question", ""))
+            self._ai_state, self._ai_error, self._ai_note = "thinking", "", ""
+            self._ai_think_t0 = time.monotonic()
+            self.root.after(500, self._ai_think_tick)
+        elif event == "token":
+            t = d.get("turn", 0)
+            if t >= self._ai_shown and t != self._ai_edit_turn:
+                # an older answer never overwrites a newer one, and the rest of a
+                # stream never overwrites what was edited on the phone; a NEW
+                # answer replaces the edited text as usual
+                self._ai_shown = t
+                self._ai_question = str(d.get("question", ""))
+                self._ai_answer = str(d.get("text", ""))
+                if t == self._ai_turn:
+                    self._ai_pending_q = ""
+                    self._ai_state = "answering"
+        elif event == "done":
+            t = d.get("turn", 0)
+            skipped = bool(d.get("skipped"))
+            if t == self._ai_edit_turn and self._ai_engine is not None:
+                self._ai_engine.set_answer(str(d.get("question", "")), self._ai_answer)
+            elif not skipped and t >= self._ai_shown:
+                self._ai_shown = t
+                self._ai_question = str(d.get("question", ""))
+                self._ai_answer = str(d.get("answer", ""))
+            if t == self._ai_turn:
+                self._ai_pending_q = ""
+                self._ai_state = "listening"
+                self._ai_note = ("no reply needed · ↻ to force" if skipped
+                                 else f"{d.get('ms', 0) / 1000:.1f}s")
+        elif event == "error":
+            if d.get("turn") in (None, self._ai_turn):
+                self._ai_error = str(d.get("message", ""))
+                self._ai_pending_q = ""
+                if self._ai_state in ("thinking", "answering"):
+                    self._ai_state = "listening"
+        elif event == "ready":
+            if d.get("error") and not self._ai_error:
+                self._ai_error = str(d.get("error"))
+            elif d.get("ms") and not self._ai_note and not self._ai_answer:
+                self._ai_note = f"{d['ms'] / 1000:.1f}s"     # switch-on test question
+        if self._ai_state == "listening" and self._ai_engine is not None \
+                and not self._ai_engine.running:
+            self._ai_state = "error"
+        self._ai_schedule_paint()
+        self._ai_publish()
+
+    def _ai_think_tick(self):
+        """Repaint the elapsed time while waiting for the first word."""
+        if self._ai_on and self._ai_state == "thinking":
+            self._ai_schedule_paint()
+            try:
+                self.root.after(500, self._ai_think_tick)
+            except (RuntimeError, tk.TclError):
+                pass
+
+    # ── panel in the notes card ──
+
+    def _ai_build_panel(self, inner):
+        bg = C["prompt"]
+        panel = tk.Frame(inner, bg=bg, highlightthickness=1,
+                         highlightbackground=C["outline"], highlightcolor=C["outline"])
+        hdr = tk.Frame(panel, bg=bg)
+        hdr.pack(fill="x", padx=(10, 4), pady=(5, 0))
+        self._ai_hdr = tk.Label(hdr, text="", bg=bg, fg=C["gold"],
+                                font=(LABEL, 7, "bold"), anchor="w")
+        self._ai_hdr.pack(side="left", fill="x", expand=True)
+        for sym, cmd in (("✕", self._ai_dismiss),
+                         ("↻", lambda: self._ai_engine and self._ai_engine.answer_now())):
+            b = tk.Label(hdr, text=sym, bg=bg, fg=C["muted"], font=(SANS, 9, "bold"),
+                         cursor="hand2", padx=5)
+            b.pack(side="right")
+            b.bind("<Button-1>", lambda e, c=cmd: c())
+            b.bind("<Enter>", lambda e, w=b: w.config(fg=C["on_s"]))
+            b.bind("<Leave>", lambda e, w=b: w.config(fg=C["muted"]))
+        self._ai_text = tk.Text(
+            panel, height=2, bg=bg, fg=C["on_s"], relief="flat", bd=0,
+            state="disabled", wrap="word", cursor="arrow", padx=10, pady=4,
+            spacing2=3, spacing3=2, highlightthickness=0, insertwidth=0,
+            selectbackground=C["outline"])
+        self._ai_text.pack(fill="both", expand=True, pady=(0, 6))
+        # mouse-wheel scrolling of a long answer: report the new view to the phone
+        self._ai_text.bind("<MouseWheel>",
+                           lambda e: self.root.after(30, self._ai_view_changed), add="+")
+        self._ai_panel = panel
+        self._ai_apply_font()
+        panel.grid(row=1, column=0, sticky="nsew", padx=(10, 10), pady=(0, 8))
+        panel.grid_remove()
+
+    def _ai_apply_font(self):
+        t = getattr(self, "_ai_text", None)
+        if t is None:
+            return
+        fs = self.font_size
+        t.config(font=(SANS, fs + 1))
+        t.tag_configure("ai_q", font=(SERIF, max(8, fs - 1), "italic"),
+                        foreground=C["on_sv"], spacing3=5)
+        t.tag_configure("ai_body", font=(SANS, fs + 1), foreground=C["on_s"])
+        t.tag_configure("ai_bullet", font=(SANS, fs + 1), foreground=C["on_s"],
+                        lmargin1=8, lmargin2=26)
+        t.tag_configure("ai_bold", font=(SANS, fs + 1, "bold"), foreground=C["gold"])
+        t.tag_configure("ai_hint", font=(SANS, max(8, fs - 2), "italic"),
+                        foreground=C["muted"])
+        t.tag_configure("ai_heard", font=(SANS, max(8, fs - 2), "italic"),
+                        foreground=C["primary"], spacing1=4)
+        self._ai_schedule_paint()
+
+    def _ai_schedule_paint(self):
+        if self._ai_paint_after is None:
+            try:
+                self._ai_paint_after = self.root.after(60, self._ai_paint)
+            except (RuntimeError, tk.TclError):
+                pass
+
+    def _ai_header_text(self):
+        cfg = self._ai_cfg()
+        prov = str(cfg.get("provider", "")).upper()
+        if self._ai_error:
+            err = self._ai_error if len(self._ai_error) <= 80 else self._ai_error[:77] + "…"
+            return f"✦  AI  ·  ⚠ {err}"
+        st = self._ai_state
+        if st == "error":
+            why = self._ai_listen_err or "toggle AI off and on"
+            why = why if len(why) <= 60 else why[:57] + "…"
+            return f"✦  AI  ·  ⚠ NOT LISTENING: {why}  ·  typed questions still work"
+        label = {
+            "loading":     "⏳ LOADING SPEECH MODEL…",
+            "downloading": f"⬇ DOWNLOADING SPEECH MODEL {self._ai_detail}%",
+            "listening":   "● LISTENING TO THE CLIENT",
+            "thinking":    f"✦ THINKING… {max(0, time.monotonic() - self._ai_think_t0):.0f}s",
+            "answering":   "✦ ANSWERING…",
+        }.get(st, st.upper())
+        if self._ai_edit_turn == self._ai_shown and self._ai_answer and \
+                st in ("listening", "answering"):
+            label = "✎ EDITED ON PHONE" + ("" if st == "listening" else "  ·  " + label)
+        if st == "listening":
+            auto = cfg.get("auto")
+            mode = f"AUTO {cfg.get('gap', 4.0):g}s" if auto else "MANUAL"
+            if self._ai_speaking:
+                label = "🔊 CLIENT SPEAKING…"
+            elif self._ai_heard and not auto:
+                label = f"● {len(self._ai_heard.split())} WORDS HEARD · ↻ TO ANSWER"
+            elif self._ai_note:
+                label += "  ·  " + (self._ai_note.upper() if "reply" in self._ai_note
+                                    else f"FIRST WORD IN {self._ai_note}")
+            label += f"  ·  {mode}"
+        return f"✦  AI  ·  {label}  ·  {prov}"
+
+    def _ai_insert_answer(self, text):
+        t = self._ai_text
+        blank = False
+        first = True
+        for raw in text.strip().split("\n"):
+            line = raw.rstrip()
+            if not line.strip():
+                blank = True
+                continue
+            if not first:
+                t.insert("end", "\n\n" if blank and not line.lstrip().startswith(("-", "*", "•"))
+                         else "\n")
+            first, blank = False, False
+            tag = "ai_body"
+            m = re.match(r"^\s*[-*•]\s+(.*)$", line)
+            if m:
+                line, tag = "•  " + m.group(1), "ai_bullet"
+            line = re.sub(r"^#+\s*", "", line)
+            for part in re.split(r"(\*\*[^*]+\*\*)", line):
+                if len(part) > 4 and part.startswith("**") and part.endswith("**"):
+                    t.insert("end", part[2:-2], (tag, "ai_bold"))
+                elif part:
+                    t.insert("end", part.replace("**", ""), tag)
+
+    def _ai_paint(self):
+        self._ai_paint_after = None
+        self._ai_update_button()
+        panel = getattr(self, "_ai_panel", None)
+        if panel is None:
+            return
+        self._ai_layout(self._ai_on)
+        if not self._ai_on:
+            return
+        self._ai_hdr.config(text=self._ai_header_text(),
+                            fg=C["red"] if self._ai_error else C["gold"])
+        t = self._ai_text
+        keep_top = t.yview()[0] if (self._ai_answer and
+                                    self._ai_view_turn == self._ai_shown) else 0.0
+        self._ai_view_turn = self._ai_shown if self._ai_answer else -1
+        t.config(state="normal")
+        t.delete("1.0", "end")
+        # The overlay shows the answer only. The client's question and their
+        # live words still go to the phone (see _ai_payload); the header line
+        # says when the client is speaking / the AI is thinking.
+        if self._ai_answer:
+            self._ai_insert_answer(self._ai_answer)
+        else:
+            auto = self._ai_cfg().get("auto")
+            hint = (("The answer appears here when the client pauses."
+                     if auto else "Press ↻ here or Answer now on the phone to answer "
+                                  "what the client said.")
+                    if self._ai_state in ("listening", "loading", "downloading",
+                                          "thinking", "answering")
+                    else "Toggle AI off and on to retry.")
+            t.insert("end", hint, "ai_hint")
+        t.config(height=1, state="disabled")   # the panel fills the card; height is a minimum
+        t.update_idletasks()
+        if keep_top:
+            t.yview_moveto(keep_top)     # a repaint of the same answer keeps your scroll
+        self._ai_view_changed()
+
+    def _ai_layout(self, full):
+        """AI on: the answer takes the whole notes card (notes, prev / next
+        previews hidden). AI off: the notes come back exactly as they were."""
+        if full == self._ai_full:
+            if full:                                  # render_slide() may have re-shown them
+                self._prev_card.grid_remove()
+                self._next_card.grid_remove()
+            return
+        self._ai_full = full
+        inner, panel = self._card_inner, self._ai_panel
+        if full:
+            inner.grid_rowconfigure(1, weight=1)
+            inner.grid_rowconfigure(2, weight=0)
+            self.text.grid_remove()
+            self._prev_card.grid_remove()
+            self._next_card.grid_remove()
+            self._manuscript_lbl.config(text="✦  AI ANSWER")
+            panel.grid()
+        else:
+            panel.grid_remove()
+            inner.grid_rowconfigure(1, weight=0)
+            inner.grid_rowconfigure(2, weight=1)
+            self.text.grid()
+            self.render_slide()                       # prev / next cards + label
+
+    def _ai_view_changed(self):
+        """Tell the phone which part of the answer the overlay is showing."""
+        t = getattr(self, "_ai_text", None)
+        if t is None:
+            return
+        try:
+            top, bot = t.yview()
+        except tk.TclError:
+            return
+        view = (round(top, 3), round(bot, 3)) if self._ai_answer else (0.0, 1.0)
+        if view != self._ai_view:
+            self._ai_view = view
+            self._ai_publish()
+
+    def _ai_scroll(self, data):
+        """Phone: move the overlay's answer view. `delta` = pages (±1),
+        `center` = fraction of the answer to centre on, `to` = top fraction."""
+        t = getattr(self, "_ai_text", None)
+        if t is None or not self._ai_answer:
+            return
+        top, bot = t.yview()
+        span = max(0.01, bot - top)
+        delta, center, to = data.get("delta"), data.get("center"), data.get("to")
+        if isinstance(delta, (int, float)) and delta:
+            new = top + float(delta) * span * 0.85      # keep a line of overlap
+        elif isinstance(center, (int, float)):
+            new = float(center) - span / 2
+        elif isinstance(to, (int, float)):
+            new = float(to)
+        else:
+            return
+        t.yview_moveto(max(0.0, min(1.0 - span, new)))
+        self._ai_view_changed()
+
+    def _ai_update_button(self):
+        b = getattr(self, "_ai_btn", None)
+        if b is None:
+            return
+        if self._ai_on:
+            b.config(text="✦  AI ON", bg=C["gold"], fg=C["bg"])
+        else:
+            b.config(text="✦  AI", bg=C["card_act"], fg=C["on_sv"])
+
+    # ── mirror to the phone (overlay/ai_state) ──
+
+    def _ai_payload(self):
+        cfg = self._ai_cfg()
+        p = cfg.get("provider", "gemini")
+        on = self._ai_on
+        return {
+            "on":       on,
+            "state":    self._ai_state if on else "off",
+            "detail":   str(self._ai_detail)[:120] if on else "",
+            "error":    (self._ai_error or self._ai_listen_err)[:300] if on else "",
+            "question": self._ai_question[:2000] if on else "",
+            "answer":   self._ai_answer[:6000] if on else "",
+            "heard":    (self._ai_pending_q or self._ai_heard)[-600:] if on else "",
+            "speaking": bool(self._ai_speaking) if on else False,
+            "view":     list(self._ai_view) if on else [0.0, 1.0],
+            "turn":     self._ai_shown if on else 0,
+            "edited":   bool(on and self._ai_edit_turn == self._ai_shown and self._ai_answer),
+            "auto":     bool(cfg.get("auto", False)),
+            "gap":      cfg.get("gap", 4.0),
+            "note":     self._ai_note if on else "",
+            "provider": p,
+            "model":    (cfg.get("models") or {}).get(p, ""),
+            "has_key":  bool((cfg.get("keys") or {}).get(p)),
+            "ctx_hash": cfg.get("ctx_hash", ""),
+            "ctx_len":  len(cfg.get("context", "")),
+            "ts":       time.time(),
+        }
+
+    def _ai_publish(self):
+        if not self._sync_mode:
+            return
+        payload = self._ai_payload()
+        with self._ai_pub_lock:
+            self._ai_pub_pending = payload
+            if self._ai_pub_busy:
+                return
+            self._ai_pub_busy = True
+        threading.Thread(target=self._ai_pub_writer, name="ai-publish", daemon=True).start()
+
+    def _ai_pub_writer(self):
+        """Single writer that always sends the newest state: a streamed answer
+        becomes a few writes a second, not one per token."""
+        while True:
+            with self._ai_pub_lock:
+                payload, self._ai_pub_pending = self._ai_pub_pending, None
+                if payload is None:
+                    self._ai_pub_busy = False
+                    return
+            try:
+                if self._sync_mode == "firebase" and self._firebase_url:
+                    r = self._fb_session().put(f"{self._firebase_url}/overlay/ai_state.json",
+                                               data=json.dumps(payload), timeout=10)
+                    if not r.ok:
+                        print(f"[AI] state push failed: HTTP {r.status_code}")
+                if self._ws_loop and self._ws_clients:
+                    msg = json.dumps({"type": "ai_state", **payload})
+                    self._ws_loop.call_soon_threadsafe(self._ws_broadcast, msg)
+            except Exception as e:                   # noqa: BLE001
+                print(f"[AI] state push failed: {type(e).__name__}: {e}")
+            time.sleep(0.25)
+
+    def _ai_heartbeat(self):
+        """Lets the phone tell 'overlay closed' from 'overlay idle'."""
+        try:
+            self._ai_publish()
+        finally:
+            try:
+                self.root.after(15000, self._ai_heartbeat)
+            except (RuntimeError, tk.TclError):
+                pass
+
+    # ── settings popup section ──
+
+    def _ai_build_settings(self, win, _lbl, refit):
+        bg = C["prompt"]
+        tk.Label(win, text="AI ANSWERS  ·  client audio → API", **_lbl).pack(
+            anchor="w", padx=14, pady=(8, 0))
+        try:
+            import ai_config
+            from live_answer import LLMError, list_models
+        except Exception as e:                       # noqa: BLE001
+            tk.Label(win, text=f"AI module missing ({type(e).__name__})", bg=bg,
+                     fg=C["red"], font=(LABEL, 7)).pack(anchor="w", padx=14)
+            return
+        cfg = self._ai_cfg(reload=True)
+        sel = {"p": cfg["provider"]}
+        entry_kw = dict(bg=C["card_dim"], fg=C["on_s"], insertbackground=C["on_s"],
+                        relief="flat", font=(SANS, 9), bd=4)
+        _mb = dict(bd=0, font=(LABEL, 7, "bold"), cursor="hand2",
+                   relief="flat", padx=8, pady=4)
+
+        prov_row = tk.Frame(win, bg=bg)
+        prov_row.pack(fill="x", padx=14, pady=(4, 4))
+        key_lbl = tk.Label(win, text="", wraplength=230, justify="left", **_lbl)
+        key_lbl.pack(anchor="w", padx=14)
+        key_e = tk.Entry(win, show="•", **entry_kw)
+        key_e.pack(fill="x", padx=14, pady=(2, 4))
+        tk.Label(win, text="Model", **_lbl).pack(anchor="w", padx=14)
+        model_e = tk.Entry(win, **entry_kw)
+        model_e.pack(fill="x", padx=14, pady=(2, 4))
+        btn_row = tk.Frame(win, bg=bg)
+        btn_row.pack(fill="x", padx=14, pady=(2, 0))
+        status = tk.Label(win, text="", bg=bg, fg=C["on_sv"], font=(LABEL, 7),
+                          anchor="w", justify="left", wraplength=230)
+        status.pack(fill="x", padx=14, pady=(4, 0))
+
+        def say(text, color=C["on_sv"]):
+            if status.winfo_exists():
+                status.config(text=text, fg=color)
+                refit()
+
+        def show(p):
+            sel["p"] = p
+            for name, b in btns.items():
+                b.config(bg=C["gold"] if name == p else C["outline"],
+                         fg=C["bg"] if name == p else C["on_sv"])
+            c = self._ai_cfg()
+            info = ai_config.PROVIDERS[p]
+            src = (c.get("key_source") or {}).get(p, "")
+            key = (c.get("keys") or {}).get(p, "")
+            if src == "saved":
+                note = f"saved {ai_config.mask_key(key)} · type to replace"
+            elif src == "env":
+                note = "from .env · type to save one here"
+            else:
+                note = f"not set · {info['key_hint']}"
+            key_lbl.config(text=f"{info['label']} API key  ({note})")
+            key_e.delete(0, "end")
+            model_e.delete(0, "end")
+            model_e.insert(0, (c.get("models") or {}).get(p) or info["model"])
+            say("")
+
+        def save():
+            p = sel["p"]
+            try:
+                ai_config.save(provider=p, key=key_e.get().strip() or None,
+                               model=model_e.get())
+            except Exception as e:                   # noqa: BLE001
+                say(f"✗ Could not save: {type(e).__name__}: {e}", C["red"])
+                return
+            self._ai_cfg(reload=True)
+            show(p)
+            if not self._ai_cfg()["keys"].get(p):
+                say("Saved, but no API key for this provider yet.", C["yellow"])
+            else:
+                say(f"Saved ✓  {ai_config.PROVIDERS[p]['label']} is used from the next answer.",
+                    C["green"])
+                if self._ai_error.startswith("No API key"):
+                    self._ai_error = ""
+            self._ai_schedule_paint()
+            self._ai_publish()
+
+        def forget():
+            p = sel["p"]
+            ai_config.save(provider=p, clear_key=True)
+            self._ai_cfg(reload=True)
+            show(p)
+            say("Saved key removed.", C["on_sv"])
+            self._ai_publish()
+
+        def test():
+            p = sel["p"]
+            info = ai_config.PROVIDERS[p]
+            key = key_e.get().strip() or (self._ai_cfg().get("keys") or {}).get(p, "")
+            model = model_e.get().strip() or info["model"]
+            if not key:
+                say("Paste a key first.", C["yellow"])
+                return
+            say("Testing…")
+
+            def work():
+                try:
+                    ids = list_models(info["base_url"], key)
+                    if model in ids:
+                        msg, col = f"✓ Key works · '{model}' is available. Press Save.", C["green"]
+                    else:
+                        hint = [i for i in ids if any(w in i for w in
+                                ("flash", "gpt-oss", "nemotron-3", "llama", "qwen"))
+                                and not any(w in i for w in
+                                ("safety", "embed", "rerank", "ocr", "parse", "guard"))
+                                ][:5] or ids[:5]
+                        msg = (f"✓ Key works, but '{model}' is not offered. Try: "
+                               + ", ".join(hint))
+                        col = C["yellow"]
+                except LLMError as e:
+                    msg, col = f"✗ {e}", C["red"]
+                except Exception as e:               # noqa: BLE001
+                    msg, col = f"✗ {type(e).__name__}: {e}", C["red"]
+                try:
+                    self.root.after(0, lambda: say(msg, col))
+                except (RuntimeError, tk.TclError):
+                    pass
+
+            threading.Thread(target=work, name="ai-test", daemon=True).start()
+
+        btns = {}
+        for name, info in ai_config.PROVIDERS.items():
+            b = tk.Button(prov_row, text=info["label"], command=lambda n=name: show(n),
+                          bg=C["outline"], fg=C["on_sv"], **_mb)
+            b.pack(side="left", padx=(0, 3))
+            btns[name] = b
+        for text, cmd, primary in (("Save", save, True), ("Test", test, False),
+                                   ("Forget key", forget, False)):
+            tk.Button(btn_row, text=text, command=cmd,
+                      bg=C["primary"] if primary else C["outline"],
+                      fg=C["bg"] if primary else C["on_s"], **_mb
+                      ).pack(side="left", padx=(0, 4))
+        key_e.bind("<Return>", lambda e: save())
+        show(sel["p"])
+
     # ── SETTINGS POPUP ───────────────────────────────────────────────────────
 
     def _open_settings(self):
@@ -2402,11 +3366,12 @@ class OverlayApp:
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.configure(bg=C["prompt"])
+        POP_W = 260
 
         self.root.update_idletasks()
         bx = self._gear_btn.winfo_rootx()
         by = self._gear_btn.winfo_rooty() + self._gear_btn.winfo_height() + 4
-        win.geometry(f"230x280+{bx - 178}+{by}")
+        win.geometry(f"{POP_W}x280+{bx - POP_W + 52}+{by}")
         self._cloak(win)
 
         _lbl = dict(bg=C["prompt"], fg=C["on_sv"], font=(LABEL, 8))
@@ -2434,9 +3399,18 @@ class OverlayApp:
 
         mode_row = tk.Frame(win, bg=C["prompt"])
         mode_row.pack(fill="x", padx=14, pady=(4, 8))
+        sync_slot = tk.Frame(win, bg=C["prompt"])   # mode inputs render here, in place
+        sync_slot.pack(fill="x")
 
         self._mode_var   = tk.StringVar(value=self._sync_mode or "none")
         self._sync_input = None   # will hold the input frame
+
+        def fit_popup():
+            if not win.winfo_exists():
+                return
+            win.update_idletasks()
+            needed_h = win.winfo_reqheight() + 10
+            win.geometry(f"{POP_W}x{needed_h}+{bx - POP_W + 52}+{by}")
 
         def set_sync_ui(mode):
             self._mode_var.set(mode)
@@ -2447,7 +3421,7 @@ class OverlayApp:
             # rebuild input area
             if self._sync_input and self._sync_input.winfo_exists():
                 self._sync_input.destroy()
-            f = tk.Frame(win, bg=C["prompt"])
+            f = tk.Frame(sync_slot, bg=C["prompt"])
             f.pack(fill="x", padx=14, pady=(0, 4))
             self._sync_input = f
             if mode == "firebase":
@@ -2491,9 +3465,7 @@ class OverlayApp:
                               cursor="hand2", pady=4
                               ).pack(fill="x")
             # resize popup
-            win.update_idletasks()
-            needed_h = win.winfo_reqheight() + 10
-            win.geometry(f"230x{needed_h}+{bx - 178}+{by}")
+            fit_popup()
 
         _mb = dict(bd=0, font=(LABEL, 7, "bold"), cursor="hand2",
                    relief="flat", padx=8, pady=4)
@@ -2513,6 +3485,11 @@ class OverlayApp:
 
         tk.Frame(win, bg=C["outline"], height=1).pack(fill="x", padx=14, pady=(4, 0))
 
+        # ── AI ANSWERS (provider, API key, model) ──
+        self._ai_build_settings(win, _lbl, lambda: fit_popup())
+
+        tk.Frame(win, bg=C["outline"], height=1).pack(fill="x", padx=14, pady=(8, 0))
+
         # ── LOAD FILE ──
         tk.Button(win, text="📂  Load File",
                   command=lambda: [win.destroy(), self.load_file()],
@@ -2531,6 +3508,7 @@ class OverlayApp:
                 win.destroy()
             # fw is a widget inside win → user clicked an entry/button, keep open
 
+        fit_popup()
         win.bind("<FocusOut>", lambda e: win.after(200, _maybe_close))
         win.focus_set()
         self._settings_win = win
@@ -2640,6 +3618,7 @@ class OverlayApp:
         self._prev_text.config(font=(SERIF, self.font_size - 2, "italic"))
         self._next_text.config(font=(SANS,  self.font_size - 2))
         self.text.config(font=(SANS, self.font_size))
+        self._ai_apply_font()
         # Copilot owns the card — the font/tags already updated live; don't repaint
         # the slide over the streaming answer (same guard as _apply_remote_content).
         if self._copilot_active:
