@@ -10,34 +10,107 @@ import aioice
 import requests
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError
+from aiortc.rtcicetransport import parse_stun_turn_uri
 
 SHARE_NODE = "screen_share"
+DISMISSED = "The presenter closed the shared screen."
+CONNECTION_LOST = "Screen share connection lost."
 # aioice waits up to 5 s for every network adapter's STUN reply before the
-# answer can be sent. A reachable STUN server replies in well under a second;
-# adapters that cannot reach it (VPN, Hyper-V, WSL) would only add delay.
+# answer can be sent. Limit the delay from unreachable adapters (VPN, Hyper-V,
+# WSL), allowing an extra second for TURN allocation.
 STUN_TIMEOUT = 2.0
+TURN_TIMEOUT = 3.0
+
+# Retry after 0.5 s to accept slow replies for 1.5 s. With a 2 s interval
+# (±20%), three missed consent probes detect silent loss in 9.3–11.7 s.
+aioice.ice.CONSENT_INTERVAL = 2
+aioice.ice.CONSENT_FAILURES = 3
+
+_stun_request = aioice.ice.StunProtocol.request
+
+
+async def _retry_consent(self, request, addr, integrity_key=None, retransmissions=None):
+    # Only consent sets zero retries. Gathering and connectivity checks use None.
+    if retransmissions == 0:
+        retransmissions = 1
+    return await _stun_request(self, request, addr, integrity_key, retransmissions)
+
+
+aioice.ice.StunProtocol.request = _retry_consent
 
 _component_candidates = aioice.Connection.get_component_candidates
 
 
 async def _gather_quickly(self, component, addresses, timeout=5):
-    if not self.turn_server:  # TURN allocations keep the full timeout
-        timeout = min(timeout, STUN_TIMEOUT)
+    timeout = min(timeout, TURN_TIMEOUT if self.turn_server else STUN_TIMEOUT)
     return await _component_candidates(self, component, addresses, timeout)
 
 
 aioice.Connection.get_component_candidates = _gather_quickly
 
+_delete_allocation = aioice.turn.TurnClientMixin.delete
 
-def active_share(value):
-    if not isinstance(value, dict) or value.get("error"):
+
+async def _release_quickly(self):
+    # A silent relay would delay ConnectionClosed until all retries finish.
+    # Let the allocation expire and skip waiting for TLS shutdown on timeout.
+    try:
+        await asyncio.wait_for(_delete_allocation(self), 1)
+    except (TimeoutError, OSError):
+        self.transport.abort()
+
+
+aioice.turn.TurnClientMixin.delete = _release_quickly
+
+
+def share_record(value):
+    """Keep the identity of an expired or finished attempt distinct from a deletion."""
+    if not isinstance(value, dict):
         return None
     share_id, offer, expires = (value.get(key) for key in ("id", "offer", "expires"))
-    if (isinstance(share_id, str) and re.fullmatch(r"[0-9a-f-]{36}", share_id)
-            and isinstance(offer, str) and 0 < len(offer) <= 48000
-            and type(expires) in (int, float) and expires > time.time() * 1000):
+    for key in (share_id, value.get("session", share_id)):
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f-]{36}", key):
+            return None
+    if (isinstance(offer, str) and 0 < len(offer) <= 48000
+            and type(expires) in (int, float)):
         return value
     return None
+
+
+def active_share(value):
+    share = share_record(value)
+    if share and not share.get("error") and share["expires"] > time.time() * 1000:
+        return share
+    return None
+
+
+def turn_server(share):
+    """aiortc uses only one TURN URL. Try the next transport on each retry."""
+    if os.getenv("TURN_URL"):
+        return RTCIceServer(os.environ["TURN_URL"], os.getenv("TURN_USERNAME"),
+                            os.getenv("TURN_PASSWORD"))
+    ice = share.get("ice")
+    if not isinstance(ice, list) or len(ice) > 8:
+        return None
+    servers = []
+    for entry in ice:
+        if not isinstance(entry, dict) or not isinstance(entry.get("urls"), list):
+            continue
+        username, credential = entry.get("username"), entry.get("credential")
+        if not isinstance(username, str) or not isinstance(credential, str):
+            continue
+        for url in entry["urls"]:
+            if not isinstance(url, str) or not url.startswith(("turn:", "turns:")):
+                continue
+            try:
+                parse_stun_turn_uri(url)
+            except ValueError:
+                continue
+            servers.append(RTCIceServer(url, username, credential))
+    attempt = share.get("attempt", 0)
+    if type(attempt) is not int or attempt < 0:
+        attempt = 0
+    return servers[attempt % len(servers)] if servers else None
 
 
 def fit_image(frame, box):
@@ -59,9 +132,12 @@ class ScreenReceiver:
         self.url = f"{db_url}/overlay/{SHARE_NODE}.json"
         self.receiver_id = str(uuid4())
         self.id = share["id"]
+        self.session = share.get("session", self.id)
+        self.turn = turn_server(share)
         self.offer = share["offer"]
         self.expires = share["expires"]
         self.stop = threading.Event()
+        self._receive_task = None
         self.frame = None          # (monotonic time, PIL image sized to self.target, BGRX bytes or None)
         self.target = None         # (width, height) of the overlay's video area
         self.want_bgrx = False     # also produce raw BGRX bytes, for crisp_view
@@ -69,7 +145,6 @@ class ScreenReceiver:
         self.fps = 0.0
         self.done = False
         self.error = None
-        self.dismissed = False
         self._latest = None        # newest decoded frame, waiting to be converted
         self._sequence = 0
         self._changed = threading.Condition()
@@ -80,6 +155,20 @@ class ScreenReceiver:
             if self.target != (width, height):
                 self.target = (width, height)
                 self._changed.notify()
+
+    def close(self):
+        """Interrupt negotiation or recv without waiting for either on the UI thread."""
+        self.stop.set()
+        task = self._receive_task
+        if task:
+            try:
+                task.get_loop().call_soon_threadsafe(self._cancel_receive)
+            except RuntimeError:
+                pass  # asyncio.run already closed the loop
+
+    def _cancel_receive(self):
+        if self._receive_task:  # never interrupt peer.close()
+            self._receive_task.cancel()
 
     def render(self):
         """Convert only the newest frame, off the network event loop.
@@ -104,14 +193,16 @@ class ScreenReceiver:
                 print(f"[Screen share] Could not draw a frame: {type(exc).__name__}: {exc}")
 
     def run(self):
-        threading.Thread(target=self.render, name="screen-render", daemon=True).start()
+        renderer = threading.Thread(target=self.render, name="screen-render", daemon=True)
+        renderer.start()
         with requests.Session() as session:
             try:
-                asyncio.run(self.receive(session))
-            except (MediaStreamError, asyncio.CancelledError):
+                if not self.stop.is_set():
+                    asyncio.run(self.receive(session))
+            except asyncio.CancelledError:
                 pass
-            except TimeoutError:
-                self.error = "The overlay stopped receiving video. Start the share again."
+            except (MediaStreamError, TimeoutError):
+                self.error = CONNECTION_LOST
             except (OSError, ValueError, requests.RequestException) as exc:
                 print(f"[Screen share] {type(exc).__name__}: {exc}")
                 self.error = "The overlay could not connect to the screen share."
@@ -122,24 +213,39 @@ class ScreenReceiver:
                 with self._changed:
                     self.done = True
                     self._changed.notify()
-                detail = "The presenter closed the shared screen." if self.dismissed else self.error
-                if detail:
+                renderer.join()
+                if self.error and not self.stop.is_set():
                     try:
-                        self.update_signal(session, error=detail)
+                        self.update_signal(session, error=self.error)
                     except requests.RequestException:
                         pass
 
+    def dismiss(self):
+        """Also works before the answer or after a loss has already been reported."""
+        with requests.Session() as session:
+            try:
+                self.update_signal(session, error=DISMISSED, dismissed=True)
+            except requests.RequestException:
+                pass
+
     def update_signal(self, session, **fields):
+        dismissing = fields.get("dismissed")
         for _ in range(4):
+            if self.stop.is_set() and not dismissing:
+                return False
             response = session.get(self.url, headers={"X-Firebase-ETag": "true"}, timeout=5)
             response.raise_for_status()
-            share = active_share(response.json())
-            if not share or share["id"] != self.id:
+            share = share_record(response.json())
+            if not share or share["id"] != self.id or share.get("session", self.id) != self.session:
                 return False
-            if "answer" in fields and (self.stop.is_set() or share.get("answer")):
+            if share.get("dismissed") or (not dismissing and (self.stop.is_set() or share.get("error"))):
                 return False
-            if "error" in fields and share.get("receiver") != self.receiver_id:
-                # A different overlay might have answered first.
+            if "answer" in fields:
+                if share.get("answer") or not active_share(share):
+                    return False
+            elif share.get("receiver") != self.receiver_id and (share.get("answer") or not dismissing):
+                # Another overlay may have answered first. Only dismissal can
+                # end an unclaimed offer, including a retry we won't display.
                 return False
             response = session.put(self.url, json={**share, **fields},
                                    headers={"If-Match": response.headers["ETag"]}, timeout=5)
@@ -150,11 +256,13 @@ class ScreenReceiver:
 
     async def receive(self, session):
         servers = [RTCIceServer("stun:stun.l.google.com:19302")]
-        if os.getenv("TURN_URL"):
-            servers.append(RTCIceServer(os.environ["TURN_URL"], os.getenv("TURN_USERNAME"),
-                                        os.getenv("TURN_PASSWORD")))
+        if self.turn:
+            servers.append(self.turn)
         peer = RTCPeerConnection(RTCConfiguration(servers))
+        self._receive_task = asyncio.current_task()
         try:
+            if self.stop.is_set():
+                return
             await peer.setRemoteDescription(RTCSessionDescription(self.offer, "offer"))
             tracks = [receiver.track for receiver in peer.getReceivers()
                       if receiver.track and receiver.track.kind == "video"]
@@ -167,13 +275,16 @@ class ScreenReceiver:
             track = tracks[0]
             started = window = time.monotonic()
             count = 0
-            while not self.stop.is_set() and time.time() * 1000 < self.expires:
+            while not self.stop.is_set():
+                if peer.connectionState in ("failed", "closed"):
+                    raise MediaStreamError
+                if self._latest is None and time.monotonic() - started >= 20:
+                    raise TimeoutError
+                if peer.connectionState != "connected" and time.time() * 1000 >= self.expires:
+                    break
                 try:
                     frame = await asyncio.wait_for(track.recv(), 0.5)
                 except TimeoutError:
-                    if peer.connectionState == "failed" or (
-                            self._latest is None and time.monotonic() - started >= 20):
-                        raise
                     frame = None
                 if frame is not None:
                     count += 1
@@ -189,4 +300,9 @@ class ScreenReceiver:
                     self.fps = count / (now - window)
                     window, count = now, 0
         finally:
-            await peer.close()
+            self._receive_task = None
+            # Peer shutdown also waits for media tasks and other transports.
+            try:
+                await asyncio.wait_for(peer.close(), 2)
+            except TimeoutError:
+                pass

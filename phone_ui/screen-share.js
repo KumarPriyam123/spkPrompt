@@ -40,7 +40,7 @@
 
   function updateControls() {
     const ready = !!capture && preview.videoWidth > 0;
-    const live = share?.peer?.connectionState === "connected";
+    const live = !!share?.connection?.connectedAt;
     const entireDisplay = sourceSurface() === "monitor";
     const videoFloat = document.pictureInPictureEnabled && typeof monitor.requestPictureInPicture === "function";
     pick.hidden = !!share;
@@ -63,6 +63,7 @@
         : "Drag on the preview to share only part of it. Reset snip restores the full source.")
         + (entireDisplay ? " Your whole display includes this window: hide controls before switching to what you want to show." : "");
     if (floatView) {
+      floatView.dot.style.background = live ? "#ff5b5b" : "#ffb020";
       floatView.reset.hidden = !region;
       floatView.hint.textContent = entireDisplay
         ? "Your whole display is shared, this window too. Keep it outside the yellow box."
@@ -124,7 +125,7 @@
     doc.title = "Visible to presenter";
     doc.body.innerHTML = FLOAT_HTML;
     const find = selector => doc.querySelector(selector);
-    const view = {win, box: find(".box"), state: find(".state"), hint: find(".hint"), reset: find(".reset")};
+    const view = {win, dot: find(".dot"), box: find(".box"), state: find(".state"), hint: find(".hint"), reset: find(".reset")};
     const video = find("video");
     video.srcObject = capture;
     video.play().catch(() => {});
@@ -186,14 +187,33 @@
     }
   };
 
-  async function readSignal(url, etag = false) {
+  async function relayServers(signal) {
+    try {
+      const response = await fetch(new URL("api/ice", location.href), {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({room: connectedFirebaseUrl}),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])
+      });
+      if (response.ok) {
+        const {iceServers} = await response.json();
+        if (Array.isArray(iceServers)) return iceServers;
+      }
+    } catch { /* Hosts without a relay can still connect directly. */ }
+    return [];
+  }
+
+  function firebaseError(action, status) {
+    const error = Error("Firebase could not " + action + " (" + status + ").");
+    error.retryable = status >= 500 || status === 429;
+    return error;
+  }
+
+  async function readSignal(url, etag = false, stop) {
     const headers = etag ? {"X-Firebase-ETag": "true"} : {};
-    const response = await fetch(url, {headers, cache: "no-store", signal: AbortSignal.timeout(5500)});
-    if (!response.ok) {
-      const error = Error("Firebase could not read the screen sharing session (" + response.status + ").");
-      error.retryable = response.status >= 500 || response.status === 429;
-      throw error;
-    }
+    const timeout = AbortSignal.timeout(5500);
+    const signal = stop ? AbortSignal.any([stop, timeout]) : timeout;
+    const response = await fetch(url, {headers, cache: "no-store", signal});
+    if (!response.ok) throw firebaseError("read the screen sharing session", response.status);
     return {value: await response.json(), etag: response.headers.get("ETag")};
   }
 
@@ -204,17 +224,17 @@
       body: JSON.stringify(value), keepalive: value === null, signal: AbortSignal.timeout(6500)
     });
     if (response.status === 412) return false;
-    if (!response.ok) throw Error("Firebase could not update the screen share (" + response.status + ").");
+    if (!response.ok) throw firebaseError("update the screen share", response.status);
     return true;
   }
 
-  async function updateSignal(current, transform) {
+  async function clearSignal(current) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const {value, etag} = await readSignal(current.url, true);
-      if (value?.id !== current.id) return false;
-      if (await writeSignal(current.url, etag, transform(value))) return true;
+      // A timed-out PUT may have landed, or the previous attempt may still own it.
+      if (value?.session !== current.session) return;
+      if (await writeSignal(current.url, etag, null)) return;
     }
-    throw Error("The screen sharing session changed. Try again.");
   }
 
   /* Wakes the signalling loop the moment Firebase or the connection changes,
@@ -251,6 +271,7 @@
       quiet: () => {
         source?.close();
         source = null;
+        waiting?.();
       }
     };
   }
@@ -258,8 +279,12 @@
   function stopShare(current) {
     if (share !== current) return;
     share = null;
-    current.bell?.quiet();
-    current.peer?.close();
+    current.stop.abort();
+    if (current.connection) {
+      current.connection.peer.onconnectionstatechange = null;
+      current.connection.bell.quiet();
+      current.connection.peer.close();
+    }
     closeFloating();
     current.crop?.stop();
     updateControls();
@@ -349,8 +374,9 @@
     if (!current) message(next
       ? "Preview only. Click Share snip to send the selected region to the overlay."
       : "Preview only. Click Start sharing to send it to the Windows overlay.");
-    if (current?.sender) updateTrack(current).catch(error => {
-      if (share === current) {
+    const connection = current?.connection;
+    if (connection?.sender) updateTrack(current, connection).catch(error => {
+      if (share?.connection === connection) {
         stopShare(current);
         message(error.message);
       }
@@ -486,12 +512,13 @@
     } catch { /* The browser's defaults still work. */ }
   }
 
-  async function updateTrack(current) {
+  async function updateTrack(current, connection) {
     const track = currentTrack(current);
-    await current.sender.replaceTrack(track);
-    await tuneSender(current);
-    if (share === current && monitor.srcObject) monitor.srcObject = new MediaStream([track]);
-    if (share === current && !region && current.sender.track === current.source) {
+    await connection.sender.replaceTrack(track);
+    await tuneSender(connection);
+    if (share?.connection !== connection) return;
+    if (monitor.srcObject) monitor.srcObject = new MediaStream([track]);
+    if (!region && connection.sender.track === current.source) {
       current.crop?.stop();
       current.crop = null;
     }
@@ -524,8 +551,12 @@
   /* "1920×1080 · 30 fps · 2.4 Mbps", from what the browser is really sending. */
   async function readStats(current) {
     let sent = null;
-    (await current.sender.getStats()).forEach(entry => {
+    const stats = await current.peer.getStats();
+    let pair;
+    stats.forEach(entry => {
       if (entry.type === "outbound-rtp" && entry.kind === "video") sent = entry;
+      if (entry.type === "transport" && entry.selectedCandidatePairId) pair = stats.get(entry.selectedCandidatePairId);
+      if (entry.type === "candidate-pair" && entry.selected) pair = entry;
     });
     if (!sent) return "";
     const before = current.sent;
@@ -538,16 +569,20 @@
     }
     const limit = {bandwidth: "network", cpu: "CPU"}[sent.qualityLimitationReason];
     if (limit) parts.push("limited by " + limit);
+    if (pair && [pair.localCandidateId, pair.remoteCandidateId].some(id => stats.get(id)?.candidateType === "relay")) {
+      parts.push("via relay");
+    }
     return parts.join(" · ");
   }
 
   /* aiortc on the overlay cannot take candidates later, so the offer must
-     carry them. One public address is enough: other adapters (VPNs, virtual
-     switches) can take seconds to give up. */
-  function iceReady(peer) {
-    let publicAt = 0;
+     carry them. With TURN, wait for a relay even if STUN succeeds first.
+     UDP-blocked networks may never produce a public address from STUN. */
+  function iceReady(peer, relay) {
+    const wanted = relay ? / typ relay\b/ : / typ srflx\b/;
+    let seenAt = 0;
     const seen = event => {
-      if (!publicAt && / typ srflx /.test(event.candidate?.candidate || "")) publicAt = Date.now();
+      if (!seenAt && wanted.test(event.candidate?.candidate || "")) seenAt = Date.now();
     };
     peer.addEventListener("icecandidate", seen);
     return async () => {
@@ -556,7 +591,7 @@
         while (peer.iceGatheringState !== "complete") {
           if (peer.signalingState === "closed") throw Error("Screen sharing stopped.");
           const now = Date.now();
-          if ((publicAt && now - publicAt >= 250) || now - started >= 4000) break;
+          if ((seenAt && now - seenAt >= 250) || now - started >= (relay ? 6000 : 4000)) break;
           await sleep(50);
         }
       } finally {
@@ -565,89 +600,209 @@
     };
   }
 
-  async function keepSharing(current) {
-    let answered = false;
-    let lastRenewed = Date.now();
-    let disconnectedAt = 0;
-    let lastSignal = Date.now();
-    while (share === current) {
-      let value;
-      try {
-        ({value} = await readSignal(current.url));
-        lastSignal = Date.now();
-      } catch (error) {
-        const retryable = error.retryable || error instanceof TypeError || error.name === "TimeoutError";
-        if (!retryable || Date.now() - lastSignal > 16000) throw error;
-        if (share === current) message("Reconnecting to Firebase…");
-        await sleep(800);
-        continue;
-      }
-      if (share !== current) return;
-      if (value?.id !== current.id) throw Error("The screen share ended. Start sharing again.");
-      if (value.error) throw Error(value.error);
-      if (!answered && value.answer) {
-        await current.peer.setRemoteDescription({type: "answer", sdp: tuneAnswer(value.answer)});
-        answered = true;
-        await tuneSender(current);
-      }
-      const state = current.peer.connectionState;
-      if (state === "connected") {
-        // Live: slow polling is enough from here, so free the push stream.
-        current.bell.quiet();
-        if (!documentPip && !monitor.srcObject && document.pictureInPictureEnabled &&
-            sourceSurface() !== "monitor") {
-          monitor.srcObject = new MediaStream([current.sender.track]);
-        }
-        await tuneSender(current);
-        const stats = await readStats(current).catch(() => "");
-        if (share !== current) return;
-        message(stats ? "Sharing live · " + stats : "Sharing live with the Windows overlay.");
-        disconnectedAt = 0;
-      } else if (state === "disconnected") {
-        disconnectedAt ||= Date.now();
-        message("Reconnecting to the overlay…");
-      }
-      updateControls();
-      if (state === "failed" || (disconnectedAt && Date.now() - disconnectedAt > 10000)) {
-        throw Error("Connection lost. Start sharing again.");
-      }
-      if (state !== "connected" && !disconnectedAt && Date.now() - current.started > 30000) {
-        throw Error("The overlay did not connect. Check that the updated overlay is open and connected to this Firebase database.");
-      }
-      if (Date.now() - lastRenewed >= 12000) {
-        const renewed = await updateSignal(current, entry => ({...entry, expires: Date.now() + lease}));
-        if (!renewed) throw Error("The screen share ended. Start sharing again.");
-        lastRenewed = Date.now();
-      }
-      await current.bell.wait(state === "connected" ? 2500 : 500);
+  const offline = "You are offline. Sharing resumes when the network is back.";
+  const delays = [0, 1000, 2000, 4000, 8000, 10000];
+
+  function reconnecting(current) {
+    if (!navigator.onLine) return offline;
+    return current.everConnected ? "Connection lost. Reconnecting…" : "Could not connect yet. Trying again…";
+  }
+
+  async function waitForNetwork(current, delay) {
+    const {signal} = current.stop;
+    while (!signal.aborted && (delay || !navigator.onLine)) {
+      if (!navigator.onLine) message(offline);
+      await new Promise(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          window.removeEventListener("online", done);
+          window.removeEventListener("offline", done);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, navigator.onLine ? delay : 10000);
+        window.addEventListener("online", done);
+        window.addEventListener("offline", done);
+        signal.addEventListener("abort", done);
+      });
+      delay = 0;
     }
   }
 
-  async function startSharing(current) {
-    message("Connecting to the overlay…");
-    try {
-      const peer = current.peer = new RTCPeerConnection({
-        iceServers: [{urls: "stun:stun.l.google.com:19302"}]
-      });
-      peer.onconnectionstatechange = () => current.bell.ring();
-      current.sender = peer.addTransceiver(currentTrack(current), {
-        direction: "sendonly", sendEncodings: [{maxBitrate: MAX_BITRATE, maxFramerate: 30}]
-      }).sender;
-      const gathered = iceReady(peer);
-      await peer.setLocalDescription(await peer.createOffer());
-      await gathered();
-      const {value, etag} = await readSignal(current.url, true);
-      if (share !== current) return;
-      if (value && !value.error && value.expires > Date.now()) {
-        throw Error("Someone is already sharing to this overlay. Try again after they stop.");
+  function retryable(error) {
+    return error.retryable || error instanceof TypeError || error.name === "TimeoutError";
+  }
+
+  function checkOwner(current, value, claiming = false) {
+    if (value?.session === current.session) {
+      // The presenter may have dismissed the previous offer during backoff.
+      if (value.dismissed === true || value.error === "The presenter closed the shared screen.") {
+        throw Error(value.error || "The presenter closed the shared screen.");
       }
-      current.started = Date.now();
-      current.claimAttempted = true;
-      const claimed = await writeSignal(current.url, etag, {
-        id: current.id, offer: peer.localDescription.sdp, expires: current.started + lease
-      });
-      if (!claimed) throw Error("Someone else started sharing. Try again after they stop.");
-      await keepSharing(current);
+    } else if (value && !value.error && value.expires > Date.now()) {
+      if (!claiming) throw Error("The screen share ended. Start sharing again.");
+      throw Error("Someone is already sharing to this overlay. Try again after they stop.");
+    }
+  }
+
+  async function claimSignal(current, connection) {
+    const {value, etag} = await readSignal(current.url, true, current.stop.signal);
+    if (share !== current) return false;
+    checkOwner(current, value, true);
+    const record = {
+      id: connection.id, session: current.session, attempt: current.attempt,
+      offer: connection.peer.localDescription.sdp, expires: Date.now() + lease
+    };
+    if (connection.relays.length) record.ice = connection.relays;
+    current.claimAttempted = true;
+    return writeSignal(current.url, etag, record);
+  }
+
+  async function keepSharing(current, connection) {
+    const {peer, bell} = connection;
+    const started = Date.now();
+    let lastRenewed = started;
+    let firebaseDown = false;
+    while (share === current) {
+      if (peer.connectionState === "failed" ||
+          (connection.disconnectedAt && Date.now() - connection.disconnectedAt > 5000)) return;
+      const renew = Date.now() - lastRenewed >= 12000;
+      let value;
+      try {
+        const result = await readSignal(current.url, renew, current.stop.signal);
+        if (share !== current) return;
+        value = result.value;
+        checkOwner(current, value);
+        if (value?.id !== connection.id) return;
+        // After a Firebase outage, renew our own lease if video is still flowing.
+        const recovering = firebaseDown && peer.connectionState === "connected";
+        if (value.error || (value.expires <= Date.now() && !recovering)) {
+          connection.answered ||= !!value.answer;
+          return;
+        }
+        if (renew) {
+          // If the overlay just wrote its answer, read it before trying again.
+          if (!await writeSignal(current.url, result.etag, {...value, expires: Date.now() + lease})) continue;
+          lastRenewed = Date.now();
+        }
+        firebaseDown = false;
+      } catch (error) {
+        if (!retryable(error)) throw error;
+        if (peer.connectionState !== "connected") return;
+        firebaseDown = true;
+      }
+      if (share !== current) return;
+      if (!connection.answered && value?.answer) {
+        connection.answered = true;
+        await peer.setRemoteDescription({type: "answer", sdp: tuneAnswer(value.answer)});
+        await tuneSender(connection);
+      }
+      const state = peer.connectionState;
+      if (!connection.answered && Date.now() - started >= (current.everConnected ? 20000 : 30000)) {
+        if (current.everConnected) return;
+        throw Error("The overlay did not connect. Check that the updated overlay is open and connected to this Firebase database.");
+      }
+      if (state === "connected") {
+        // Live: slow polling is enough from here, so free the push stream.
+        bell.quiet();
+        if (!documentPip && !monitor.srcObject && document.pictureInPictureEnabled &&
+            sourceSurface() !== "monitor") {
+          monitor.srcObject = new MediaStream([connection.sender.track]);
+        }
+        await tuneSender(connection);
+        const stats = await readStats(connection).catch(() => "");
+        if (share !== current) return;
+        if (peer.connectionState === "connected") {
+          message(stats ? "Sharing live · " + stats : "Sharing live with the Windows overlay.");
+        }
+      }
+      await bell.wait(state === "connected" ? 2500 : 500);
+    }
+  }
+
+  function markDisconnected(current, connection) {
+    if (connection.connectedAt && Date.now() - connection.connectedAt >= 10000) current.retries = 0;
+    connection.connectedAt = 0;
+  }
+
+  function connectionChanged(current, connection) {
+    const state = connection.peer.connectionState;
+    const now = Date.now();
+    if (state === "connected") {
+      current.everConnected = true;
+      connection.connectedAt ||= now;
+      message("Sharing live with the Windows overlay.");
+    } else {
+      markDisconnected(current, connection);
+      if (state === "disconnected" || state === "failed") message(reconnecting(current));
+    }
+    connection.disconnectedAt = state === "disconnected" ? connection.disconnectedAt || now : 0;
+    updateControls();
+    connection.bell.ring();
+  }
+
+  async function connect(current, relays) {
+    const stun = [{urls: "stun:stun.l.google.com:19302"}, {urls: "stun:stun.cloudflare.com:3478"}];
+    let peer;
+    try {
+      peer = new RTCPeerConnection({iceServers: [...stun, ...relays]});
+    } catch (error) {
+      if (!relays.length) throw error;
+      // A malformed TURN URL can make the browser reject the whole list.
+      relays = [];
+      peer = new RTCPeerConnection({iceServers: stun});
+    }
+    // Hidden tabs throttle timers without a peer. Keep the old one until now.
+    current.connection?.peer.close();
+    const connection = current.connection = {
+      id: crypto.randomUUID(), peer, relays, bell: doorbell(current.url), source: current.source
+    };
+    peer.onconnectionstatechange = () => connectionChanged(current, connection);
+    connection.sender = peer.addTransceiver(currentTrack(current), {
+      direction: "sendonly", sendEncodings: [{maxBitrate: MAX_BITRATE, maxFramerate: 30}]
+    }).sender;
+    const gathered = iceReady(peer, relays.length > 0);
+    await peer.setLocalDescription(await peer.createOffer());
+    await gathered();
+    if (share !== current) return;
+    try {
+      if (!await claimSignal(current, connection)) return;
+    } catch (error) {
+      if (retryable(error)) return;
+      throw error;
+    }
+    await keepSharing(current, connection);
+  }
+
+  async function startSharing(current) {
+    try {
+      let delay = 0;
+      while (share === current) {
+        await waitForNetwork(current, delay);
+        if (share !== current) return;
+        delay = 0;
+        message(current.attempt ? reconnecting(current) : "Connecting to the overlay…");
+        const relays = await relayServers(current.stop.signal);
+        if (share !== current) return;
+        if (!navigator.onLine) continue;
+        await connect(current, relays);
+        if (share !== current) return;
+        const connection = current.connection;
+        connection.peer.onconnectionstatechange = null;
+        connection.bell.quiet();
+        markDisconnected(current, connection);
+        if (connection.answered && !current.everConnected) {
+          current.unconnected++;
+          if (current.unconnected >= (connection.relays.length ? 4 : 2)) {
+            throw Error("The two networks could not connect." + (connection.relays.length ? ""
+              : " Set up a relay: see 'Sharing across different networks' in the README."));
+          }
+        }
+        current.attempt++;
+        delay = delays[Math.min(current.retries++, delays.length - 1)];
+        message(reconnecting(current));
+        updateControls();
+      }
     } catch (error) {
       if (share === current) {
         if (dialog.open) {
@@ -659,9 +814,9 @@
         }
       }
     } finally {
-      current.bell.quiet();
+      // Let an in-flight conditional PUT settle before checking ownership.
       if (current.claimAttempted) {
-        try { await updateSignal(current, () => null); }
+        try { await clearSignal(current); }
         catch { /* The lease expires if the browser cannot reach Firebase. */ }
       }
     }
@@ -669,10 +824,10 @@
 
   start.onclick = () => {
     if (share || !capture || !preview.videoWidth) return;
-    const url = connectedFirebaseUrl + "/overlay/screen_share.json";
     const current = share = {
-      id: crypto.randomUUID(), url, bell: doorbell(url),
-      source: capture.getVideoTracks()[0], started: Date.now()
+      session: crypto.randomUUID(), attempt: 0, retries: 0, unconnected: 0, everConnected: false,
+      url: connectedFirebaseUrl + "/overlay/screen_share.json", stop: new AbortController(),
+      source: capture.getVideoTracks()[0]
     };
     updateControls();
     // Open the visible-area window now, while this click still allows it.

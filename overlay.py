@@ -1,6 +1,8 @@
 import tkinter as tk
 from tkinter import filedialog
 import ctypes, re, sys, os, threading, json, time, asyncio
+import queue
+from copy import deepcopy
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
@@ -155,7 +157,13 @@ class OverlayApp:
 
         self._quitting = False
         self._share = None
-        self._last_share_id = None
+        self._share_panel = None
+        self._share_view = None
+        self._share_photo = None
+        self._share_poll = None
+        self._share_events = queue.SimpleQueue()
+        self._seen_share_ids = set()
+        self._dismissed_sessions = set()
         self._setup_window()
         self._build_ui()
         self._cloak(self.root)
@@ -218,8 +226,8 @@ class OverlayApp:
         if getattr(self, "_quitting", False):
             return                       # idempotent — ignore a second close event
         self._quitting = True
-        if self._share:
-            self._share.stop.set()
+        self._sync_version += 1
+        self._close_screen_share()
         if self._rec is not None:
             self._rec.abort()            # release the audio device; don't wait
         if self._ai_engine is not None:
@@ -364,47 +372,108 @@ class OverlayApp:
 
     # ── BODY ─────────────────────────────────────────────────────────────────
 
-    def _on_fb_share(self, value, version):
-        from screen_receiver import active_share
+    def _on_fb_share(self, value, version, poll=None):
+        from screen_receiver import share_record
 
-        share = active_share(value)
-        snapshot = dict(share) if share else None
-        self.root.after(0, lambda: self._apply_screen_share(snapshot, version))
+        # The stream mutates its local mirror on the next patch. Neither the
+        # stream nor the fallback GET thread may call Tk (including after).
+        if value is None or share_record(value):
+            self._share_events.put((deepcopy(value), version, poll))
+
+    def _drain_share_events(self, version):
+        if self._quitting or self._sync_version != version:
+            return
+        while not self._share_events.empty():
+            value, source, poll = self._share_events.get_nowait()
+            if poll is None or poll is self._share_poll:
+                self._apply_screen_share(value, source)
+        self.root.after(50, self._drain_share_events, version)
+
+    def _poll_screen_share(self, url, version, stop):
+        """A network change can leave the push stream silently stalled for 75 s."""
+        import requests
+
+        with requests.Session() as session:
+            while not stop.is_set():
+                started = time.monotonic()
+                try:
+                    response = session.get(url, timeout=1.5)
+                    response.raise_for_status()
+                    if not stop.is_set():
+                        self._on_fb_share(response.json(), version, stop)
+                except requests.RequestException:
+                    pass
+                stop.wait(max(0, 1.5 - (time.monotonic() - started)))
+
+    def _stop_share_receiver(self):
+        if self._share_poll:
+            self._share_poll.set()
+            self._share_poll = None
+        if self._share:
+            self._share.close()
+            self._share = None
+
+    def _close_screen_share(self):
+        self._stop_share_receiver()
+        if self._share_view:
+            self._share_view.destroy()
+            self._share_view = None
+        if self._share_panel:
+            self._share_panel.destroy()
+            self._share_panel = None
+            self._share_photo = None
+
+    def _dismiss_screen_share(self):
+        receiver = self._share
+        self._dismissed_sessions.add(receiver.session)
+        self._close_screen_share()
+        threading.Thread(target=receiver.dismiss, name="screen-dismiss", daemon=True).start()
 
     def _apply_screen_share(self, share, version):
-        from screen_receiver import ScreenReceiver
-        from PIL import ImageTk
-
         if self._sync_version != version or self._quitting:
             return
-        if self._share:
-            if share and self._share.id == share["id"]:
-                self._share.expires = share["expires"]
-                return
-            self._share.stop.set()
-        if (not share or self._last_share_id == share["id"] or share.get("answer")
-                or not self._capture_excluded):
+        if share is None or not self._capture_excluded:
+            self._close_screen_share()
             return
-        self._last_share_id = share["id"]
-        receiver = self._share = ScreenReceiver(self._firebase_url, share)
-        panel = tk.Frame(self._body, bg="black")
+        from screen_receiver import ScreenReceiver, active_share
+
+        session = share.get("session", share["id"])
+        if self._share and self._share.session != session:
+            self._close_screen_share()
+        if self._share and self._share.id == share["id"]:
+            # The peer decides whether expiry matters. An old snapshot or our
+            # own error echo must not tear down a live or reconnecting panel.
+            self._share.expires = max(self._share.expires, share["expires"])
+            return
+        if share["id"] in self._seen_share_ids or share.get("answer") or not active_share(share):
+            return
+        self._seen_share_ids.add(share["id"])
+        receiver = ScreenReceiver(self._firebase_url, share)
+        if session in self._dismissed_sessions:
+            threading.Thread(target=receiver.dismiss, name="screen-dismiss", daemon=True).start()
+            return
+        self._stop_share_receiver()
+        self._share = receiver
+        if self._share_panel is None:
+            self._open_share_panel(version)
+        threading.Thread(target=receiver.run, name="screen-receiver", daemon=True).start()
+
+    def _open_share_panel(self, version):
+        from PIL import ImageTk
+
+        panel = self._share_panel = tk.Frame(self._body, bg="black")
         panel.place(relwidth=1, relheight=1)
         header = tk.Frame(panel, bg=C["bar"])
         header.pack(fill="x")
         tk.Label(header, text="Shared screen", bg=C["bar"], fg=C["on_s"]).pack(side="left", padx=10)
 
-        def dismiss():
-            receiver.dismissed = True
-            receiver.stop.set()
-
-        tk.Button(header, text="Stop viewing", command=dismiss).pack(side="right")
+        tk.Button(header, text="Stop viewing", command=self._dismiss_screen_share).pack(side="right")
         info = tk.Label(header, text="", bg=C["bar"], fg=C["on_sv"], font=(LABEL, 7))
         info.pack(side="right", padx=8)
         # No border or padding: the receiver scales each frame to exactly this area.
         image = tk.Label(panel, bg="black", fg="white", text="Connecting to the shared screen…",
                          bd=0, padx=0, pady=0, highlightthickness=0)
         image.pack(fill="both", expand=True)
-        threading.Thread(target=receiver.run, name="screen-receiver", daemon=True).start()
         # On a scaled display Windows enlarges this whole window, halving the
         # video's resolution at 200%. A capture-excluded DPI-aware popup kept
         # over the video area shows it at the screen's real resolution instead.
@@ -419,9 +488,12 @@ class OverlayApp:
         except Exception as exc:  # noqa: BLE001 - the Tk view below still works
             print(f"[Screen share] Sharp view unavailable: {type(exc).__name__}: {exc}")
             view = None
-        photo = None
+        self._share_view = view
+        frame = None
         shown = None
         info_at = 0.0
+        first_id = self._share.id
+        lost_at = None
 
         def covered():
             """Something of the overlay's own (a menu, a popup) is over the video.
@@ -434,48 +506,63 @@ class OverlayApp:
             return any(hit is not None and hit is not image for hit in hits)
 
         def paint():
-            nonlocal photo, shown, info_at
-            if (receiver.done or receiver.stop.is_set() or self._sync_version != version or
-                    time.time() * 1000 >= receiver.expires or not self._capture_excluded):
-                receiver.stop.set()
-                if view:
-                    view.destroy()
-                if self._share is receiver:
-                    self._share = None
-                panel.destroy()
+            nonlocal frame, shown, info_at, lost_at
+            if self._share_panel is not panel:
                 return
+            receiver = self._share
+            now = time.monotonic()
+            if (self._sync_version != version or self._quitting or not self._capture_excluded
+                    or (receiver.done and not receiver.error)):
+                self._close_screen_share()
+                return
+            if receiver.done:
+                if not self._share_poll:
+                    lost_at = now
+                    self._share_poll = threading.Event()
+                    threading.Thread(target=self._poll_screen_share,
+                                     args=(receiver.url, version, self._share_poll),
+                                     name="screen-poll", daemon=True).start()
+                elif now - lost_at >= 60:
+                    self._close_screen_share()
+                    return
+
+            # Keep the last rendered frame (including its sharp copy) across
+            # attempts, even when the new offer beats our own loss detection.
+            frame = receiver.frame or frame
+            receiver.want_bgrx = view is not None
             width, height = image.winfo_width(), image.winfo_height()
             visible = image.winfo_viewable() and width > 1 and height > 1
             # Until the first frame, the label's "Connecting…" text stays visible.
-            sharp = view is not None and visible and receiver.frame is not None and not covered()
+            sharp = view is not None and visible and frame is not None and not covered()
             if sharp:
                 view.place(image.winfo_rootx(), image.winfo_rooty(), width, height,
                            float(self.root.attributes("-alpha")))
-                receiver.want_bgrx = True
                 receiver.set_target(*view.size)
             else:
                 if view:
                     view.hide()
                 if visible:
                     receiver.set_target(width, height)
-            frame = receiver.frame
-            if frame and frame[0] != shown and visible:
+            if frame and (frame[0], sharp) != shown and visible:
                 # Frames arrive already scaled to the video area, off the UI thread.
                 if sharp:
-                    if frame[2] is not None:
-                        view.show(*frame[1].size, frame[2])
-                        shown = frame[0]
+                    view.show(*frame[1].size, frame[2])
                 else:
                     # Pasting into the same Tk image is cheaper than making a new one.
                     bitmap = frame[1]
+                    photo = self._share_photo
                     if photo is not None and (photo.width(), photo.height()) == bitmap.size:
                         photo.paste(bitmap)
                     else:
-                        photo = ImageTk.PhotoImage(bitmap)
-                        image.configure(image=photo, text="")
-                    shown = frame[0]
-            now = time.monotonic()
-            if receiver.source_size and now - info_at >= 0.5:
+                        self._share_photo = ImageTk.PhotoImage(bitmap)
+                        image.configure(image=self._share_photo, text="")
+                shown = (frame[0], sharp)
+            if receiver.done or (receiver.id != first_id and not receiver.frame):
+                label = info if frame else image
+                if label.cget("text") != "Reconnecting…":
+                    label.configure(text="Reconnecting…")
+                info_at = 0.0
+            elif receiver.source_size and now - info_at >= 0.5:
                 info_at = now
                 width, height = receiver.source_size
                 text = f"{width}×{height} · {receiver.fps:.0f} fps"
@@ -1796,7 +1883,9 @@ class OverlayApp:
             threading.Thread(target=self._firebase_stream,
                              args=(self._firebase_url, node, handler, v),
                              name=f"fb-{node}", daemon=True).start()
-        self._last_share_id = None
+        self._close_screen_share()
+        self._seen_share_ids.clear()
+        self._drain_share_events(v)
         threading.Thread(target=self._firebase_stream,
                          args=(self._firebase_url, "screen_share",
                                lambda value: self._on_fb_share(value, v), v),

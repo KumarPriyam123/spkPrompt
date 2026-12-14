@@ -290,8 +290,18 @@ Connect both devices to the same Firebase database. In the web client, click **S
 
 When sharing starts, Chrome and Edge open a small always-on-top **floating view**. It shows the whole source with the yellow box, so you can see what is visible while you work in other tabs or apps. Drag inside it to move the box, or use **Full source** and **Stop**. If you share your whole display, keep the floating view outside the box. **Hide controls** reopens the floating view if you closed it. In browsers without it, **Floating view** shows the shared picture instead. When sharing a tab, Chrome's **Share this tab instead** button switches the share to the tab you are on. Return to **Manage screen share** to adjust the snip or stop sharing. The presenter can also end the share with **Stop viewing**.
 
-The dialog shows what is being sent, for example `1920×1080 · 30 fps · 2.1 Mbps`, and says when the network or CPU is limiting quality. The overlay header shows the received size and frame rate.
+The dialog shows what is being sent, for example `1920×1080 · 30 fps · 2.1 Mbps`, and says when the network or CPU is limiting quality. The overlay header shows the received size and frame rate. If the connection drops, the overlay keeps the last picture on screen and shows **Reconnecting…**. The share reconnects by itself.
 
 On a scaled display (125%, 150%, 200%…), Windows enlarges the overlay, which would blur the shared screen. The overlay therefore draws the video in a separate window that is DPI-aware and sits exactly over the video area, so it shows at the screen's real resolution. Like the overlay, that window is excluded from screen capture; if Windows cannot exclude it, the overlay shows the video itself instead. Overlay menus or popups that open over the video switch back to the overlay's own view while they are open.
 
-One live share is supported per Firebase database. Use a trusted Firebase room. Anyone with write access to its `overlay/screen_share` path can publish a share offer. Firebase carries connection details, and WebRTC carries the video. Set `TURN_URL`, `TURN_USERNAME`, and `TURN_PASSWORD` in the desktop app environment when your network requires a TURN relay. Deploy the full `phone_ui` web client, including the snip worker.
+One live share is supported per Firebase database. Use a trusted Firebase room. Anyone with write access to its `overlay/screen_share` path can publish a share offer. Firebase carries connection details, and WebRTC carries the video. Deploy the full `phone_ui` web client, including the snip worker.
+
+### Sharing across different networks
+
+When the browser and the overlay are on different networks, a router or firewall can block a direct WebRTC connection. A TURN relay forwards the video when that happens. The video stays end-to-end encrypted through the relay.
+
+1. In the Cloudflare dashboard, go to **Realtime > TURN Server** and create a TURN key. The first 1,000 GB each month are free, then it's $0.05 per GB.
+2. In your Vercel project's **Environment Variables**, add `TURN_KEY_ID` and `TURN_KEY_API_TOKEN` from Cloudflare. Set `FIREBASE_URL` to the same database URL you use in the overlay. Only that room gets relay access.
+3. Redeploy the Vercel project. There's nothing to set on the overlay's computer. The browser includes the relay credentials with the share, and they last 12 hours in the room.
+
+For another TURN provider, keep `FIREBASE_URL` and use `TURN_URLS` (comma separated), `TURN_USERNAME`, and `TURN_PASSWORD` in Vercel in place of the two Cloudflare variables. To override the relay on the overlay's computer only, set `TURN_URL` (one URL), `TURN_USERNAME`, and `TURN_PASSWORD` in its `.env` file.
